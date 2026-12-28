@@ -2,14 +2,20 @@ package githubclient
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/hellej/pr-slack-reminder-action/internal/apiclients/retry"
 	"github.com/hellej/pr-slack-reminder-action/internal/config"
 	"github.com/hellej/pr-slack-reminder-action/internal/models"
+	"github.com/hellej/pr-slack-reminder-action/internal/utilities"
+	"github.com/hellej/pr-slack-reminder-action/testhelpers/loghelpers"
+	"github.com/hellej/pr-slack-reminder-action/testhelpers/retryhelpers"
 )
 
 const testMergedSinceDay = "2026-08-15"
@@ -109,7 +115,7 @@ func TestSearchMergedPRsMapsNodesPerAlias(t *testing.T) {
 			},
 		),
 	}
-	testClient := &client{graphql: graphqlClient{transport: transport}}
+	testClient := &client{graphql: graphqlClient{transport: transport, retryPolicy: retry.DefaultPolicy()}}
 
 	prResults, err := testClient.searchMergedPRs(
 		context.Background(), testRepositories, testMergedSince,
@@ -145,7 +151,7 @@ func TestSearchMergedPRsMapsNodesPerAlias(t *testing.T) {
 }
 
 func TestSearchMergedPRsLogsTruncatedRepository(t *testing.T) {
-	captured := captureLogOutput(t)
+	captured := loghelpers.CaptureLog(t)
 	transport := &recordingTransport{
 		status: 200,
 		responseBody: searchResponseJSON(
@@ -156,7 +162,7 @@ func TestSearchMergedPRsLogsTruncatedRepository(t *testing.T) {
 			},
 		),
 	}
-	testClient := &client{graphql: graphqlClient{transport: transport}}
+	testClient := &client{graphql: graphqlClient{transport: transport, retryPolicy: retry.DefaultPolicy()}}
 
 	if _, err := testClient.searchMergedPRs(
 		context.Background(), testRepositories, testMergedSince,
@@ -174,7 +180,7 @@ func TestSearchMergedPRsLogsTruncatedRepository(t *testing.T) {
 }
 
 func TestSearchMergedPRsFailsOnAnyError(t *testing.T) {
-	withoutRetryDelay(t)
+	retryPolicy, _ := retryhelpers.SkipAndRecordWaits()
 
 	tests := []struct {
 		name             string
@@ -199,6 +205,14 @@ func TestSearchMergedPRsFailsOnAnyError(t *testing.T) {
 				"EXCESSIVE_PAGINATION Requesting 200 records exceeds the first 100 limit",
 		},
 		{
+			name:   "error nested under a search alias",
+			status: 200,
+			responseBody: `{"data":{"s0":{"nodes":null},"s1":{"nodes":[]}},"errors":[{"type":"FORBIDDEN",` +
+				`"path":["s0","nodes"],"message":"Resource not accessible by integration"}]}`,
+			expectedErrorMsg: "error fetching merged pull requests: field error on [s0 nodes]: " +
+				"FORBIDDEN Resource not accessible by integration",
+		},
+		{
 			name:             "alias missing from the data",
 			status:           200,
 			responseBody:     searchResponseJSON(map[string]int{"s0": 0}, map[string][]string{"s0": {}}),
@@ -209,7 +223,7 @@ func TestSearchMergedPRsFailsOnAnyError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			transport := &recordingTransport{status: tt.status, responseBody: tt.responseBody}
-			testClient := &client{graphql: graphqlClient{transport: transport}}
+			testClient := &client{graphql: graphqlClient{transport: transport, retryPolicy: retryPolicy}}
 
 			prResults, err := testClient.searchMergedPRs(
 				context.Background(), testRepositories, testMergedSince,
@@ -235,9 +249,8 @@ func mergedNodesSinceJSON(mergedAts ...string) []string {
 
 // The day-granularity qualifier returns up to one extra day of merges, so the exact cut is here.
 func TestFindRecentlyMergedPRsCutsTheWindowClientSide(t *testing.T) {
-	transport := &recordingTransport{
-		status: 200,
-		responseBody: searchResponseJSON(
+	testClient, _ := mergedFetchClient(
+		searchResponseJSON(
 			map[string]int{"s0": 3},
 			map[string][]string{"s0": {
 				mergedPullRequestNodeJSON(1, "Merged inside the window", "2026-08-15T10:00:00Z"),
@@ -248,11 +261,13 @@ func TestFindRecentlyMergedPRsCutsTheWindowClientSide(t *testing.T) {
 				),
 			}},
 		),
-	}
-	testClient := &client{graphql: graphqlClient{transport: transport}}
+		nil,
+		retry.DefaultPolicy(),
+	)
 
 	prs, err := testClient.FindRecentlyMergedPRs(
-		context.Background(), testRepositories[:1], noTestFilters, testMergedSince,
+		context.Background(), testRepositories[:1], noTestFilters, testMergedSince, nil,
+		PRFetchOptions{},
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -263,25 +278,26 @@ func TestFindRecentlyMergedPRsCutsTheWindowClientSide(t *testing.T) {
 }
 
 func TestFindRecentlyMergedPRsKeepsTheNewestUpToTheCap(t *testing.T) {
-	if MaxMergedPRsToFetch != 15 {
-		t.Fatalf("MaxMergedPRsToFetch = %d, expected 15", MaxMergedPRsToFetch)
+	if MaxMergedPRsToFetch != 6 {
+		t.Fatalf("MaxMergedPRsToFetch = %d, expected 6", MaxMergedPRsToFetch)
 	}
 
 	mergedAts := make([]string, MaxMergedPRsToFetch+3)
 	for index := range mergedAts {
 		mergedAts[index] = fmt.Sprintf("2026-08-16T%02d:00:00Z", index)
 	}
-	transport := &recordingTransport{
-		status: 200,
-		responseBody: searchResponseJSON(
+	testClient, enrich := mergedFetchClient(
+		searchResponseJSON(
 			map[string]int{"s0": len(mergedAts)},
 			map[string][]string{"s0": mergedNodesSinceJSON(mergedAts...)},
 		),
-	}
-	testClient := &client{graphql: graphqlClient{transport: transport}}
+		reviewedAndCommentedFixtures(len(mergedAts), nil),
+		retry.DefaultPolicy(),
+	)
 
 	prs, err := testClient.FindRecentlyMergedPRs(
-		context.Background(), testRepositories[:1], noTestFilters, testMergedSince,
+		context.Background(), testRepositories[:1], noTestFilters, testMergedSince, nil,
+		PRFetchOptions{},
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -294,33 +310,9 @@ func TestFindRecentlyMergedPRsKeepsTheNewestUpToTheCap(t *testing.T) {
 	if numbers := prNumbersOf(prs); !reflect.DeepEqual(numbers, expectedNumbers) {
 		t.Errorf("PR numbers = %v, expected %v", numbers, expectedNumbers)
 	}
-}
-
-// Reviewers and the snooze are never fetched for a merged PR.
-func TestFindRecentlyMergedPRsFetchesNoReviewers(t *testing.T) {
-	transport := &recordingTransport{
-		status: 200,
-		responseBody: searchResponseJSON(
-			map[string]int{"s0": 1},
-			map[string][]string{"s0": mergedNodesSinceJSON("2026-08-20T12:00:00Z")},
-		),
-	}
-	testClient := &client{graphql: graphqlClient{transport: transport}}
-
-	prs, err := testClient.FindRecentlyMergedPRs(
-		context.Background(), testRepositories[:1], noTestFilters, testMergedSince,
-	)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if transport.calls != 1 {
-		t.Errorf("GraphQL requests = %d, expected 1", transport.calls)
-	}
-	if len(prs) != 1 {
-		t.Fatalf("expected 1 PR, got %d", len(prs))
-	}
-	if prs[0].ApprovedByUsers != nil || prs[0].CommentedByUsers != nil || prs[0].SnoozedUntil != nil {
-		t.Errorf("expected no reviewers and no snooze on a merged PR, got %+v", prs[0])
+	// The enrichment is handed the capped set, never the whole search result.
+	if !reflect.DeepEqual(enrich.requestedNumbers, [][]int{expectedNumbers}) {
+		t.Errorf("enriched %v, expected one request for %v", enrich.requestedNumbers, expectedNumbers)
 	}
 }
 
@@ -358,20 +350,22 @@ func TestFindRecentlyMergedPRsAppliesFilters(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			transport := &recordingTransport{
-				status: 200,
-				responseBody: searchResponseJSON(
+			testClient, _ := mergedFetchClient(
+				searchResponseJSON(
 					map[string]int{"s0": 2},
 					map[string][]string{"s0": {excludedNode, keptNode}},
 				),
-			}
-			testClient := &client{graphql: graphqlClient{transport: transport}}
+				nil,
+				retry.DefaultPolicy(),
+			)
 
 			prs, err := testClient.FindRecentlyMergedPRs(
 				context.Background(),
 				testRepositories[:1],
 				func(models.Repository) config.Filters { return tt.filters },
 				testMergedSince,
+				nil,
+				PRFetchOptions{},
 			)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
@@ -380,5 +374,301 @@ func TestFindRecentlyMergedPRsAppliesFilters(t *testing.T) {
 				t.Errorf("PR numbers = %v, expected [2]", numbers)
 			}
 		})
+	}
+}
+
+// The merged fetch runs a search and then an enrichment, two differently shaped requests.
+type mergedFetchTransport struct {
+	searchResponse string
+	enrich         *fakeEnrichTransport
+}
+
+func (t *mergedFetchTransport) Post(
+	ctx context.Context, body []byte,
+) (int, json.RawMessage, error) {
+	if strings.Contains(string(body), "type: ISSUE") {
+		return 200, json.RawMessage(t.searchResponse), nil
+	}
+	return t.enrich.Post(ctx, body)
+}
+
+func mergedFetchClient(
+	searchResponse string, fixtureByNumber map[int]enrichFixture, retryPolicy retry.Policy,
+) (*client, *fakeEnrichTransport) {
+	enrich := &fakeEnrichTransport{fixtureByNumber: fixtureByNumber}
+	transport := &mergedFetchTransport{searchResponse: searchResponse, enrich: enrich}
+	return &client{graphql: graphqlClient{transport: transport, retryPolicy: retryPolicy}}, enrich
+}
+
+// The fixture PR is snoozed as well: the merged list keeps it, since a merged row asks for nothing.
+func TestFindRecentlyMergedPRsCarriesReviewersAndKeepsASnoozedPR(t *testing.T) {
+	testClient, _ := mergedFetchClient(
+		searchResponseJSON(
+			map[string]int{"s0": 1},
+			map[string][]string{"s0": mergedNodesSinceJSON("2026-08-20T12:00:00Z")},
+		),
+		map[int]enrichFixture{1: {
+			reviews:                  []map[string]any{reviewNodeJSON("APPROVED", "approver-one")},
+			latestOpinionatedReviews: []map[string]any{reviewNodeJSON("APPROVED", "approver-one")},
+			comments: []map[string]any{
+				commentNodeJSON("commenter-one", "nice", time.Now()),
+				commentNodeJSON("snoozer", "/snooze for 3 days", time.Now()),
+			},
+		}},
+		retry.DefaultPolicy(),
+	)
+
+	prs, err := testClient.FindRecentlyMergedPRs(
+		context.Background(), testRepositories[:1], noTestFilters, testMergedSince, nil,
+		PRFetchOptions{},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(prs) != 1 {
+		t.Fatalf("expected 1 PR, got %d", len(prs))
+	}
+	assertLogins(t, "approvers", prs[0].ApprovedByUsers, []string{"approver-one"})
+	assertLogins(t, "commenters", prs[0].CommentedByUsers, []string{"commenter-one", "snoozer"})
+
+	expectedMergedAt := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	if mergedAt := prs[0].GetMergedAt(); mergedAt == nil || !mergedAt.Equal(expectedMergedAt) {
+		t.Errorf("MergedAt = %v, expected %v: enrichment keeps the search's merge data", mergedAt, expectedMergedAt)
+	}
+	if prs[0].SnoozedUntil == nil {
+		t.Error("SnoozedUntil = nil, expected the snooze to be parsed off the comments")
+	}
+}
+
+// A reviewer query must not take down a canvas-enabled run.
+func TestFindRecentlyMergedPRsDegradesWhenEnrichmentFails(t *testing.T) {
+	retryPolicy, _ := retryhelpers.SkipAndRecordWaits()
+	logOutput := loghelpers.CaptureLog(t)
+
+	testClient, _ := mergedFetchClient(
+		searchResponseJSON(
+			map[string]int{"s0": 2},
+			map[string][]string{"s0": mergedNodesSinceJSON(
+				"2026-08-20T12:00:00Z", "2026-08-21T12:00:00Z",
+			)},
+		),
+		map[int]enrichFixture{1: {requestStatus: 500}},
+		retryPolicy,
+	)
+
+	prs, err := testClient.FindRecentlyMergedPRs(
+		context.Background(), testRepositories[:1], noTestFilters, testMergedSince, nil,
+		PRFetchOptions{},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if numbers := prNumbersOf(prs); !reflect.DeepEqual(numbers, []int{2, 1}) {
+		t.Fatalf("PR numbers = %v, expected [2 1]", numbers)
+	}
+	if prs[0].ApprovedByUsers != nil || prs[0].CommentedByUsers != nil {
+		t.Errorf("expected no reviewers after a failed enrichment, got %+v", prs[0])
+	}
+	if prs[0].HasCompleteReviewerInfo || prs[1].HasCompleteReviewerInfo {
+		t.Error("HasCompleteReviewerInfo = true, expected false after a failed enrichment")
+	}
+	if !strings.Contains(logOutput.String(), "status 500") {
+		t.Errorf("expected the enrichment failure to be logged, got:\n%s", logOutput.String())
+	}
+}
+
+func cachedMergedPR(number int, title string) PR {
+	return PR{
+		PullRequest:             &PullRequest{Number: number, Title: title, Merged: true},
+		Repository:              testRepositories[0],
+		ApprovedByUsers:         []Collaborator{{Login: "cached-approver"}},
+		HasCompleteReviewerInfo: true,
+	}
+}
+
+// The live check reads the log for an enrichment, so not even its log line may appear.
+func TestFindRecentlyMergedPRsSendsNoEnrichmentWhenEveryResultIsCached(t *testing.T) {
+	logOutput := loghelpers.CaptureLog(t)
+	testClient, enrich := mergedFetchClient(
+		searchResponseJSON(
+			map[string]int{"s0": 2},
+			map[string][]string{"s0": mergedNodesSinceJSON("2026-08-20T12:00:00Z", "2026-08-21T12:00:00Z")},
+		),
+		nil,
+		retry.DefaultPolicy(),
+	)
+
+	prs, err := testClient.FindRecentlyMergedPRs(
+		context.Background(), testRepositories[:1], noTestFilters, testMergedSince,
+		[]PR{cachedMergedPR(1, "Cached PR 1"), cachedMergedPR(2, "Cached PR 2")},
+		PRFetchOptions{},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if numbers := prNumbersOf(prs); !reflect.DeepEqual(numbers, []int{2, 1}) {
+		t.Errorf("PR numbers = %v, expected [2 1]", numbers)
+	}
+	if len(enrich.requestedNumbers) != 0 {
+		t.Errorf("enriched %v, expected no enrichment request", enrich.requestedNumbers)
+	}
+	if strings.Contains(logOutput.String(), "Fetching pull request reviews and comments") {
+		t.Errorf("expected no enrichment logged, got:\n%s", logOutput.String())
+	}
+}
+
+func TestFindRecentlyMergedPRsMatchesTheCacheByRepositoryAndNumber(t *testing.T) {
+	testClient, enrich := mergedFetchClient(
+		searchResponseJSON(
+			map[string]int{"s0": 1},
+			map[string][]string{"s0": mergedNodesSinceJSON("2026-08-20T12:00:00Z")},
+		),
+		reviewedAndCommentedFixtures(1, nil),
+		retry.DefaultPolicy(),
+	)
+	otherRepositoryPR := cachedMergedPR(1, "Cached PR 1 of another repository")
+	otherRepositoryPR.Repository = testRepositories[1]
+
+	prs, err := testClient.FindRecentlyMergedPRs(
+		context.Background(), testRepositories[:1], noTestFilters, testMergedSince,
+		[]PR{otherRepositoryPR},
+		PRFetchOptions{},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(prs) != 1 || prs[0].GetTitle() != "PR 1" {
+		t.Errorf("got %+v, expected the searched PR 1, enriched", prs)
+	}
+	if !reflect.DeepEqual(enrich.requestedNumbers, [][]int{{1}}) {
+		t.Errorf("enriched %v, expected one request for [1]", enrich.requestedNumbers)
+	}
+}
+
+func TestFindRecentlyMergedPRsKeepsCachedPRsWhenEnrichingTheRestFails(t *testing.T) {
+	retryPolicy, _ := retryhelpers.SkipAndRecordWaits()
+	testClient, _ := mergedFetchClient(
+		searchResponseJSON(
+			map[string]int{"s0": 2},
+			map[string][]string{"s0": mergedNodesSinceJSON("2026-08-20T12:00:00Z", "2026-08-21T12:00:00Z")},
+		),
+		map[int]enrichFixture{1: {requestStatus: 500}},
+		retryPolicy,
+	)
+	cachedPR := cachedMergedPR(2, "Cached PR 2")
+
+	prs, err := testClient.FindRecentlyMergedPRs(
+		context.Background(), testRepositories[:1], noTestFilters, testMergedSince, []PR{cachedPR},
+		PRFetchOptions{},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(prs) != 2 {
+		t.Fatalf("expected 2 PRs, got %d", len(prs))
+	}
+	if !reflect.DeepEqual(prs[0], cachedPR) {
+		t.Errorf("PR 2 = %+v, expected the cached PR as saved", prs[0])
+	}
+	if prs[1].GetNumber() != 1 || prs[1].ApprovedByUsers != nil || prs[1].HasCompleteReviewerInfo {
+		t.Errorf("PR 1 = %+v, expected it without reviewer info", prs[1])
+	}
+}
+
+// 30 merges: past MaxMergedPRsToFetch, and past one enrichment batch of 25.
+func TestFindPRsMergedSinceEnrichesEveryMergeInTheWindow(t *testing.T) {
+	mergedAts := make([]string, 30)
+	for index := range mergedAts {
+		mergedAts[index] = fmt.Sprintf("2026-08-16T%02d:%02d:00Z", index/2, 30*(index%2))
+	}
+	mergedBeforeTheWindow := mergedPullRequestNodeJSON(31, "Merged before the window", "2026-08-15T08:00:00Z")
+	testClient, enrich := mergedFetchClient(
+		searchResponseJSON(
+			map[string]int{"s0": len(mergedAts) + 1},
+			map[string][]string{"s0": append(mergedNodesSinceJSON(mergedAts...), mergedBeforeTheWindow)},
+		),
+		reviewedAndCommentedFixtures(len(mergedAts), nil),
+		retry.DefaultPolicy(),
+	)
+
+	prs, err := testClient.FindPRsMergedSince(
+		context.Background(), testRepositories[:1], noTestFilters, testMergedSince,
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	expectedNumbersNewestFirst := numbersUpTo(len(mergedAts))
+	slices.Reverse(expectedNumbersNewestFirst)
+	assertPRNumbers(t, prs, expectedNumbersNewestFirst)
+	for _, pr := range prs {
+		if !pr.HasCompleteReviewerInfo {
+			t.Errorf("PR %d has no complete reviewer info, expected every PR enriched", pr.GetNumber())
+		}
+	}
+	batchSizes := utilities.Map(enrich.requestedNumbers, func(batch []int) int { return len(batch) })
+	slices.Sort(batchSizes)
+	if !reflect.DeepEqual(batchSizes, []int{5, 25}) {
+		t.Errorf("enrichment batch sizes = %v, expected [5 25]", batchSizes)
+	}
+}
+
+func TestFindPRsMergedSinceAppliesFilters(t *testing.T) {
+	testClient, _ := mergedFetchClient(
+		searchResponseJSON(
+			map[string]int{"s0": 2},
+			map[string][]string{"s0": mergedNodesSinceJSON("2026-08-20T12:00:00Z", "2026-08-21T12:00:00Z")},
+		),
+		nil,
+		retry.DefaultPolicy(),
+	)
+
+	prs, err := testClient.FindPRsMergedSince(
+		context.Background(),
+		testRepositories[:1],
+		func(models.Repository) config.Filters { return config.Filters{IgnoredTerms: []string{"PR 2"}} },
+		testMergedSince,
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if numbers := prNumbersOf(prs); !reflect.DeepEqual(numbers, []int{1}) {
+		t.Errorf("PR numbers = %v, expected [1]", numbers)
+	}
+}
+
+// Unlike FindRecentlyMergedPRs, which falls back to rows without reviewers: a median over
+// unenriched PRs would be wrong.
+func TestFindPRsMergedSinceFailsWhenEnrichmentFails(t *testing.T) {
+	retryPolicy, _ := retryhelpers.SkipAndRecordWaits()
+	testClient, _ := mergedFetchClient(
+		searchResponseJSON(
+			map[string]int{"s0": 2},
+			map[string][]string{"s0": mergedNodesSinceJSON("2026-08-20T12:00:00Z", "2026-08-21T12:00:00Z")},
+		),
+		map[int]enrichFixture{1: {requestStatus: 500}},
+		retryPolicy,
+	)
+
+	prs, err := testClient.FindPRsMergedSince(
+		context.Background(), testRepositories[:1], noTestFilters, testMergedSince,
+	)
+	if err == nil || !strings.Contains(err.Error(), "status 500") {
+		t.Fatalf("error = %v with %d PRs, expected the enrichment failure", err, len(prs))
+	}
+}
+
+func TestFindPRsMergedSinceFailsWhenTheSearchFails(t *testing.T) {
+	transport := &recordingTransport{
+		status:       200,
+		responseBody: `{"data":null,"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`,
+	}
+	testClient := &client{graphql: graphqlClient{transport: transport, retryPolicy: retry.DefaultPolicy()}}
+
+	_, err := testClient.FindPRsMergedSince(
+		context.Background(), testRepositories, noTestFilters, testMergedSince,
+	)
+	if err == nil || !strings.Contains(err.Error(), "error fetching merged pull requests") {
+		t.Errorf("error = %v, expected the search failure", err)
 	}
 }

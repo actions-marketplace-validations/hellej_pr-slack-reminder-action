@@ -1,13 +1,16 @@
 package githubclient
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/hellej/pr-slack-reminder-action/internal/models"
+	"github.com/hellej/pr-slack-reminder-action/internal/utilities"
 )
 
 const rateLimitField = "rateLimit"
@@ -87,8 +90,34 @@ func newPullRequestFragment(name, selection string) pullRequestFragment {
 	}
 }
 
+func (f pullRequestFragment) selection() pullRequestSelection {
+	return pullRequestSelection{
+		definitions: f.text,
+		body:        func(string) string { return "..." + f.name },
+	}
+}
+
+// Selected only with PRFetchOptions.IsReadingAssignees on, by the enrichment and GetPRs queries
+// alone. See [githubclient.spec.md § Behaviour](githubclient.spec.md#behaviour)
+const assignedActorsSelection = `
+  assignedActors(first: 10) { nodes { __typename ... on User { login name } } }`
+
+func withAssignedActorsIf(isReadingAssignees bool, selection string) string {
+	if !isReadingAssignees {
+		return selection
+	}
+	return selection + assignedActorsSelection
+}
+
+// What each aliased pullRequest selects. The body gets the alias's own number variable, such as
+// "$num0", for a field taking the PR number as an argument. A fragment cannot carry it.
+type pullRequestSelection struct {
+	definitions string // fragment definitions appended after the operation, empty when none
+	body        func(numberVariable string) string
+}
+
 func buildPullRequestsQuery(
-	references []models.PullRequestRef, fragment pullRequestFragment,
+	references []models.PullRequestRef, selection pullRequestSelection,
 ) graphqlQuery {
 	query := graphqlQuery{
 		variables:         map[string]any{},
@@ -116,12 +145,12 @@ func buildPullRequestsQuery(
 			"$"+ownerVariable+":String!", "$"+nameVariable+":String!", "$"+numberVariable+":Int!",
 		)
 		pullRequestSelections[index] = fmt.Sprintf(
-			"  %s: repository(owner:$%s,name:$%s){ pullRequest(number:$%s){ ...%s } }",
-			alias, ownerVariable, nameVariable, numberVariable, fragment.name,
+			"  %s: repository(owner:$%s,name:$%s){ pullRequest(number:$%s){ %s } }",
+			alias, ownerVariable, nameVariable, numberVariable, selection.body("$"+numberVariable),
 		)
 	}
 
-	query.text = assembleQuery(variableDeclarations, pullRequestSelections, fragment.text)
+	query.text = assembleQuery(variableDeclarations, pullRequestSelections, selection.definitions)
 	return query
 }
 
@@ -152,7 +181,29 @@ func logEnrichment(repository models.Repository, number int, node pullRequestNod
 		return
 	}
 	log.Printf(
-		"Found %d reviews and %d timeline comments for PR %v/%d",
-		len(node.Reviews.Nodes), len(node.Comments.Nodes), repository, number,
+		"Found %d reviews, %d timeline comments and %d review threads for PR %v/%d, mergeable: %q, "+
+			"first ready for review: %s",
+		len(node.Reviews.Nodes), len(node.Comments.Nodes), len(node.ReviewThreads.Nodes),
+		repository, number, node.Mergeable, firstReadyForReviewLogText(node),
 	)
+}
+
+// A PR with a fetch error has its own error line, and its assignees may be unread.
+func logAssignees(pr PR) {
+	if !pr.HasCompleteReviewerInfo {
+		return
+	}
+	assigneeLogins := utilities.Map(pr.Assignees, func(assignee Collaborator) string { return assignee.Login })
+	log.Printf(
+		"Assignees of PR %v/%d: %s",
+		pr.Repository, pr.GetNumber(), cmp.Or(strings.Join(assigneeLogins, ", "), "none"),
+	)
+}
+
+func firstReadyForReviewLogText(node pullRequestNode) string {
+	readyAt := firstReadyForReviewEventAt(node)
+	if readyAt == nil {
+		return "never"
+	}
+	return readyAt.Format(time.RFC3339)
 }

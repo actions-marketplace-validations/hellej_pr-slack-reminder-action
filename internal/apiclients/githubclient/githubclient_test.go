@@ -7,13 +7,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/google/go-github/v78/github"
 	"github.com/hellej/pr-slack-reminder-action/internal/apiclients/githubclient"
+	"github.com/hellej/pr-slack-reminder-action/internal/apiclients/retry"
 	"github.com/hellej/pr-slack-reminder-action/internal/config"
 	"github.com/hellej/pr-slack-reminder-action/internal/models"
 	"github.com/hellej/pr-slack-reminder-action/internal/utilities"
@@ -38,7 +41,7 @@ func (m *mockActionsService) DownloadArtifact(
 
 type mockHTTPClient struct{}
 
-func (m *mockHTTPClient) Get(url string) (*http.Response, error) {
+func (m *mockHTTPClient) Do(request *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200}, nil
 }
 
@@ -47,6 +50,7 @@ func newTestClient(opts mockgithubclient.MockGitHubClientOptions) githubclient.C
 		&mockHTTPClient{},
 		&mockActionsService{},
 		mockgithubclient.NewGraphQLTransport(opts),
+		retry.DefaultPolicy(),
 	)
 }
 
@@ -322,13 +326,23 @@ func TestFindOneOrNoPRs(t *testing.T) {
 			expectedCommenterLogins: []string{"issue-commenter", "another-issue-commenter"},
 		},
 		{
-			name: "PR with title containing ignored-term should be filtered out",
+			name: "PRs with titles containing any ignored-term should be filtered out",
 			mockPRs: []*github.PullRequest{
 				{
 					Number:  github.Ptr(132),
 					Title:   github.Ptr("Release v1.0 (beta)"),
 					Draft:   github.Ptr(false),
 					HTMLURL: github.Ptr("https://github.com/owner/repo/pull/132"),
+					User: &github.User{
+						Login: github.Ptr("author"),
+						Name:  github.Ptr("PR Author"),
+					},
+				},
+				{
+					Number:  github.Ptr(134),
+					Title:   github.Ptr("Weekly Automated Update"),
+					Draft:   github.Ptr(false),
+					HTMLURL: github.Ptr("https://github.com/owner/repo/pull/134"),
 					User: &github.User{
 						Login: github.Ptr("author"),
 						Name:  github.Ptr("PR Author"),
@@ -656,7 +670,7 @@ func TestGetPRsMapsStateAndMerged(t *testing.T) {
 			references := []models.PullRequestRef{
 				{Repository: models.Repository{Owner: "testowner", Name: "testrepo"}, Number: 7},
 			}
-			prs, err := client.GetPRs(context.Background(), references, noFilters)
+			prs, err := client.GetPRs(context.Background(), references, noFilters, githubclient.PRFetchOptions{})
 
 			if err != nil {
 				t.Fatalf("GetPRs() returned error: %v", err)
@@ -690,7 +704,7 @@ func TestGetPRsFailsWhenPRIsNotFound(t *testing.T) {
 	references := []models.PullRequestRef{
 		{Repository: models.Repository{Owner: "test-org", Name: "test-repo"}, Number: 404},
 	}
-	_, err := client.GetPRs(context.Background(), references, noFilters)
+	_, err := client.GetPRs(context.Background(), references, noFilters, githubclient.PRFetchOptions{})
 
 	expectedMessage := "PR test-org/test-repo/404 not found - check the path and permissions"
 	if err == nil {
@@ -788,7 +802,7 @@ func TestFindOpenPRs_CapsDraftsAndOpenPRsSeparately(t *testing.T) {
 			draftPRCount:           20,
 			includeDrafts:          true,
 			expectedOpenPRNumbers:  rangeOfNumbers(1, githubclient.MaxPRsToFetch),
-			expectedDraftPRNumbers: rangeOfNumbers(draftFirstNumber+1, 15), // MaxDraftPRsToFetch, kept literal on purpose
+			expectedDraftPRNumbers: rangeOfNumbers(draftFirstNumber+1, 10), // MaxDraftPRsToFetch, kept literal on purpose
 			expectedOpenPRsCapped:  true,
 			expectedDraftPRsCapped: true,
 		},
@@ -798,7 +812,7 @@ func TestFindOpenPRs_CapsDraftsAndOpenPRsSeparately(t *testing.T) {
 			draftPRCount:           20,
 			includeDrafts:          true,
 			expectedOpenPRNumbers:  rangeOfNumbers(1, 3),
-			expectedDraftPRNumbers: rangeOfNumbers(draftFirstNumber+1, 15), // MaxDraftPRsToFetch, kept literal on purpose
+			expectedDraftPRNumbers: rangeOfNumbers(draftFirstNumber+1, 10), // MaxDraftPRsToFetch, kept literal on purpose
 			expectedDraftPRsCapped: true,
 		},
 		{
@@ -882,5 +896,264 @@ func TestFindOpenPRsCarriesTheUpdateTimeThroughEnrichment(t *testing.T) {
 	}
 	if got := result.PRs[0].GetUpdatedAt(); !got.Equal(updatedAt) {
 		t.Errorf("expected UpdatedAt %v, got %v", updatedAt, got)
+	}
+}
+
+type namedPRFetch struct {
+	name  string
+	fetch func() ([]githubclient.PR, error)
+}
+
+func openAndReferencedPRFetches(
+	client githubclient.Client, repository models.Repository, numbers ...int,
+) []namedPRFetch {
+	references := utilities.Map(numbers, func(number int) models.PullRequestRef {
+		return models.PullRequestRef{Repository: repository, Number: number}
+	})
+	return []namedPRFetch{
+		{
+			name: "FindOpenPRs",
+			fetch: func() ([]githubclient.PR, error) {
+				result, err := client.FindOpenPRs(
+					context.Background(), []models.Repository{repository}, noFilters,
+					githubclient.PRFetchOptions{},
+				)
+				return result.PRs, err
+			},
+		},
+		{
+			name: "GetPRs",
+			fetch: func() ([]githubclient.PR, error) {
+				return client.GetPRs(context.Background(), references, noFilters, githubclient.PRFetchOptions{})
+			},
+		},
+	}
+}
+
+func TestFetchedPRsCarryTheFirstReadyForReviewEventTime(t *testing.T) {
+	createdAt := time.Now().Add(-240 * time.Hour).UTC().Truncate(time.Second)
+	firstReadyForReviewEventAt := time.Now().Add(-48 * time.Hour).UTC().Truncate(time.Second)
+	repository := models.Repository{Owner: "o", Name: "repo"}
+
+	client := newTestClient(mockgithubclient.MockGitHubClientOptions{
+		PRs: []*github.PullRequest{
+			makePRFixture(7, false, createdAt, createdAt),
+			makePRFixture(8, false, createdAt, createdAt),
+		},
+		FirstReadyForReviewEventAtByPRNumber: map[int]time.Time{7: firstReadyForReviewEventAt},
+	})
+
+	for _, tt := range openAndReferencedPRFetches(client, repository, 7, 8) {
+		t.Run(tt.name, func(t *testing.T) {
+			prs, err := tt.fetch()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			prByNumber := map[int]githubclient.PR{}
+			for _, pr := range prs {
+				prByNumber[pr.GetNumber()] = pr
+			}
+
+			markedReady := prByNumber[7].FirstReadyForReviewEventAt
+			if markedReady == nil || !markedReady.Equal(firstReadyForReviewEventAt) {
+				t.Errorf(
+					"PR 7 FirstReadyForReviewEventAt = %v, expected %v",
+					markedReady, firstReadyForReviewEventAt,
+				)
+			}
+			if neverMarkedReady := prByNumber[8].FirstReadyForReviewEventAt; neverMarkedReady != nil {
+				t.Errorf("PR 8 FirstReadyForReviewEventAt = %v, expected nil", *neverMarkedReady)
+			}
+		})
+	}
+}
+
+func TestFetchedPRsCarryStaleApprovers(t *testing.T) {
+	now := time.Now()
+	repository := models.Repository{Owner: "o", Name: "repo"}
+
+	client := newTestClient(mockgithubclient.MockGitHubClientOptions{
+		PRs: []*github.PullRequest{makePRFixture(7, false, now, now)},
+		ReviewsByPRNumber: map[int][]*github.PullRequestReview{
+			7: {mockgithubclient.NewReview("carol", "Carol", "DISMISSED")},
+		},
+		ReviewDismissalsByPRNumber: map[int][]mockgithubclient.ReviewDismissal{
+			7: {mockgithubclient.NewDismissedApproval("carol", "Carol")},
+		},
+	})
+
+	for _, tt := range openAndReferencedPRFetches(client, repository, 7) {
+		t.Run(tt.name, func(t *testing.T) {
+			prs, err := tt.fetch()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(prs) != 1 {
+				t.Fatalf("expected 1 PR, got %d", len(prs))
+			}
+
+			expectedStaleApprovedBy := []githubclient.Collaborator{{Login: "carol", Name: "Carol"}}
+			if !reflect.DeepEqual(prs[0].StaleApprovedByUsers, expectedStaleApprovedBy) {
+				t.Errorf(
+					"StaleApprovedByUsers = %+v, expected %+v",
+					prs[0].StaleApprovedByUsers, expectedStaleApprovedBy,
+				)
+			}
+			if len(prs[0].CommentedByUsers) != 0 {
+				t.Errorf("CommentedByUsers = %+v, expected none", prs[0].CommentedByUsers)
+			}
+		})
+	}
+}
+
+func approvingReviewsByPRNumber(numbers ...int) map[int][]*github.PullRequestReview {
+	reviewsByPRNumber := map[int][]*github.PullRequestReview{}
+	for _, number := range numbers {
+		reviewsByPRNumber[number] = []*github.PullRequestReview{
+			mockgithubclient.NewReview("approver", "Approver", "APPROVED"),
+		}
+	}
+	return reviewsByPRNumber
+}
+
+func TestFindOpenPRsFetchesTheRequiredCheckStatusOfApprovedPRsOnly(t *testing.T) {
+	now := time.Now()
+	recording := &mockgithubclient.FetchRecording{}
+	openPRs := makeOpenPRFixtures(6, 0) // 1 to 6
+	draft := makePRFixture(7, true, now, now)
+	client := newTestClient(mockgithubclient.MockGitHubClientOptions{
+		PRs:               append(openPRs, draft),
+		ReviewsByPRNumber: approvingReviewsByPRNumber(1, 2, 3, 4, 6, 7),
+		TimelineCommentsByPRNumber: map[int][]*github.IssueComment{
+			6: {mockgithubclient.NewTimelineComment("snoozer", "Snoozer", "/snooze for 3 days", now)},
+		},
+		FailingRequiredCheckPRNumbers: []int{1, 5, 6, 7},
+		PassingRequiredCheckPRNumbers: []int{2},
+		PendingRequiredCheckPRNumbers: []int{3},
+		Recording:                     recording,
+	})
+	repository := models.Repository{Owner: "o", Name: "repo"}
+
+	result, err := client.FindOpenPRs(
+		context.Background(), []models.Repository{repository}, noFilters,
+		githubclient.PRFetchOptions{IncludeDrafts: true},
+	)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.CheckStatusErr != nil {
+		t.Errorf("CheckStatusErr = %v, expected nil", result.CheckStatusErr)
+	}
+	refsOf := func(numbers ...int) []models.PullRequestRef {
+		return utilities.Map(numbers, func(number int) models.PullRequestRef {
+			return models.PullRequestRef{Repository: repository, Number: number}
+		})
+	}
+	expectedRequests := [][]models.PullRequestRef{refsOf(1, 2, 3, 4)}
+	if !slices.EqualFunc(recording.CheckStatusRequests, expectedRequests, slices.Equal) {
+		t.Errorf("CheckStatusRequests = %v, expected %v", recording.CheckStatusRequests, expectedRequests)
+	}
+	if len(recording.EnrichmentRequests) != 1 || len(recording.EnrichmentRequests[0]) != 7 {
+		t.Errorf("EnrichmentRequests = %v, expected one request for all 7 PRs", recording.EnrichmentRequests)
+	}
+
+	statusByNumber := map[int]githubclient.RequiredChecksStatus{}
+	for _, pr := range result.PRs {
+		statusByNumber[pr.GetNumber()] = pr.RequiredChecksStatus
+	}
+	expectedStatusByNumber := map[int]githubclient.RequiredChecksStatus{
+		1: githubclient.RequiredChecksFailing,
+		2: githubclient.RequiredChecksPassing,
+		3: githubclient.RequiredChecksUnknown,
+		4: githubclient.RequiredChecksUnknown,
+		5: githubclient.RequiredChecksUnknown,
+		7: githubclient.RequiredChecksUnknown,
+	}
+	if !maps.Equal(statusByNumber, expectedStatusByNumber) {
+		t.Errorf("RequiredChecksStatus by PR number = %v, expected %v", statusByNumber, expectedStatusByNumber)
+	}
+}
+
+func TestFindOpenPRsReturnsThePRsWhenTheCheckStatusFetchFails(t *testing.T) {
+	client := newTestClient(mockgithubclient.MockGitHubClientOptions{
+		PRs:                           makeOpenPRFixtures(1, 0),
+		ReviewsByPRNumber:             approvingReviewsByPRNumber(1),
+		FailingRequiredCheckPRNumbers: []int{1},
+		CheckStatusError:              errors.New("resource not accessible by integration"),
+	})
+
+	result, err := client.FindOpenPRs(
+		context.Background(), []models.Repository{{Owner: "o", Name: "repo"}}, noFilters,
+		githubclient.PRFetchOptions{},
+	)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(errorText(result.CheckStatusErr), "resource not accessible by integration") {
+		t.Errorf("CheckStatusErr = %v, expected the mock's check status error", result.CheckStatusErr)
+	}
+	if len(result.PRs) != 1 || result.PRs[0].RequiredChecksStatus != githubclient.RequiredChecksUnknown {
+		t.Errorf("PRs = %+v, expected PR 1 with unknown RequiredChecksStatus", result.PRs)
+	}
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func TestFindOpenPRsReadsWhichPRsAreInAMergeQueue(t *testing.T) {
+	now := time.Now()
+	client := newTestClient(mockgithubclient.MockGitHubClientOptions{
+		PRs: []*github.PullRequest{
+			makePRFixture(7, false, now, now),
+			makePRFixture(8, false, now, now),
+			makePRFixture(9, false, now, now),
+			makePRFixture(10, false, now, now),
+		},
+		ReviewsByPRNumber:     approvingReviewsByPRNumber(7, 9),
+		ErrByPRNumber:         map[int]error{10: errors.New("network timeout")},
+		InMergeQueuePRNumbers: []int{7, 8, 10},
+	})
+
+	result, err := client.FindOpenPRs(
+		context.Background(), []models.Repository{{Owner: "o", Name: "repo"}}, noFilters,
+		githubclient.PRFetchOptions{},
+	)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	isInMergeQueueByPRNumber := map[int]bool{}
+	for _, pr := range result.PRs {
+		isInMergeQueueByPRNumber[pr.GetNumber()] = pr.IsInMergeQueue
+	}
+	expected := map[int]bool{7: true, 8: true, 9: false, 10: false}
+	if !maps.Equal(isInMergeQueueByPRNumber, expected) {
+		t.Errorf("IsInMergeQueue by PR number = %v, expected %v", isInMergeQueueByPRNumber, expected)
+	}
+}
+
+func TestGetPRsReadsNoPRAsInAMergeQueue(t *testing.T) {
+	now := time.Now()
+	client := newTestClient(mockgithubclient.MockGitHubClientOptions{
+		PRs:                   []*github.PullRequest{makePRFixture(7, false, now, now)},
+		InMergeQueuePRNumbers: []int{7},
+	})
+	references := []models.PullRequestRef{
+		{Repository: models.Repository{Owner: "o", Name: "repo"}, Number: 7},
+	}
+
+	prs, err := client.GetPRs(context.Background(), references, noFilters, githubclient.PRFetchOptions{})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(prs) != 1 || prs[0].IsInMergeQueue {
+		t.Errorf("expected one PR not in a merge queue, got %+v", prs)
 	}
 }

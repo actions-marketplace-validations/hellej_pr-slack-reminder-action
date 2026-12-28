@@ -33,11 +33,14 @@ const (
 	InputGlobalFilters               string = "filters"
 	InputRepositoryFilters           string = "repository-filters"
 	InputSlackUserIdByGitHubUsername string = "github-user-slack-user-id-mapping"
-	InputPRListHeading               string = "pr-list-heading"
 	InputNoPRsMessage                string = "no-prs-message"
 	InputOldPRThresholdHours         string = "old-pr-threshold-hours"
 	InputGroupByRepository           string = "group-by-repository"
 	InputPRTrackerCanvasLink         string = "pr-tracker-canvas-link"
+	InputCollapsePRsFromAuthors      string = "collapse-prs-from-authors"
+	InputShowMergedPRsInMessage      string = "show-merged-prs-in-message"
+	InputShowMergeStatsInMessage     string = "show-merge-stats-in-message"
+	InputShowAssigneesAsAuthors      string = "show-assignees-as-authors"
 
 	MaxRepositories int = 30
 
@@ -75,10 +78,14 @@ func (c Config) CanvasEnabled() bool {
 
 type ContentInputs struct {
 	SlackUserIdByGitHubUsername map[string]string
-	PRListHeading               string
 	NoPRsMessage                string
 	OldPRThresholdHours         int
 	GroupByRepository           bool
+	CollapsePRsFromAuthors      []string
+	ShowMergedPRsInMessage      bool
+	// Nil leaves the choice to the run. See [config.spec.md § Behaviour](config.spec.md#behaviour)
+	ShowMergeStatsInMessage *bool
+	ShowAssigneesAsAuthors  bool
 }
 
 func (c Config) Print() {
@@ -117,15 +124,21 @@ func GetConfig() (Config, error) {
 	globalFilters, err6 := GetGlobalFiltersFromInput(InputGlobalFilters)
 	repositoryFilters, err7 := GetRepositoryFiltersFromInput(InputRepositoryFilters)
 	slackUserIdByGitHubUsername, err8 := inputhelpers.GetInputMapping(InputSlackUserIdByGitHubUsername)
-	prListHeading := inputhelpers.GetInput(InputPRListHeading)
 	noPRsMessage := inputhelpers.GetInput(InputNoPRsMessage)
 	oldPRsThresholdHours, err9 := inputhelpers.GetInputInt(InputOldPRThresholdHours)
 	groupByRepository, err10 := inputhelpers.GetInputBool(InputGroupByRepository)
 	prTrackerCanvasURL := inputhelpers.GetInput(InputPRTrackerCanvasLink)
 	prTrackerCanvasID, err11 := getCanvasIDFromLink(prTrackerCanvasURL)
+	collapsePRsFromAuthors := utilities.Filter(
+		inputhelpers.GetInputList(InputCollapsePRsFromAuthors),
+		func(login string) bool { return login != "" },
+	)
+	showMergedPRsInMessage, err12 := inputhelpers.GetInputBoolOr(InputShowMergedPRsInMessage, true)
+	showMergeStatsInMessage, err13 := inputhelpers.GetInputOptionalBool(InputShowMergeStatsInMessage)
+	showAssigneesAsAuthors, err14 := inputhelpers.GetInputBool(InputShowAssigneesAsAuthors)
 
 	if err := errors.Join(
-		err1, err2, err3, err4, err5, err6, err7, err8, err9, err10, err11,
+		err1, err2, err3, err4, err5, err6, err7, err8, err9, err10, err11, err12, err13, err14,
 	); err != nil {
 		return Config{}, err
 	}
@@ -138,7 +151,7 @@ func GetConfig() (Config, error) {
 		return models.ParseRepository(repoPath)
 	})
 	if err != nil {
-		return Config{}, fmt.Errorf("invalid repositories input: %v", err)
+		return Config{}, fmt.Errorf("invalid repositories input: %w", err)
 	}
 
 	config := Config{
@@ -157,10 +170,13 @@ func GetConfig() (Config, error) {
 		RepositoryFilters:       repositoryFilters,
 		ContentInputs: ContentInputs{
 			SlackUserIdByGitHubUsername: slackUserIdByGitHubUsername,
-			PRListHeading:               prListHeading,
 			NoPRsMessage:                noPRsMessage,
 			OldPRThresholdHours:         oldPRsThresholdHours,
 			GroupByRepository:           groupByRepository,
+			CollapsePRsFromAuthors:      collapsePRsFromAuthors,
+			ShowMergedPRsInMessage:      showMergedPRsInMessage,
+			ShowMergeStatsInMessage:     showMergeStatsInMessage,
+			ShowAssigneesAsAuthors:      showAssigneesAsAuthors,
 		},
 		PRTrackerCanvasID: prTrackerCanvasID,
 	}
@@ -193,9 +209,6 @@ func (c Config) validate() error {
 	if err := c.validateRepositoryNames(); err != nil {
 		return err
 	}
-	if err := c.validateHeadingOptions(); err != nil {
-		return err
-	}
 	if err := c.validateStateArtifactName(); err != nil {
 		return err
 	}
@@ -216,12 +229,12 @@ func (c Config) validateRepositoryNames() error {
 }
 
 func validateDuplicateRepositories(repositories []models.Repository) error {
-	repositoryPaths := make(map[string]bool, len(repositories))
+	isSeenByRepositoryPath := make(map[string]bool, len(repositories))
 	for _, repo := range repositories {
-		if repositoryPaths[repo.GetPath()] {
+		if isSeenByRepositoryPath[repo.GetPath()] {
 			return fmt.Errorf("duplicate repository '%s' found in github-repositories", repo.GetPath())
 		}
-		repositoryPaths[repo.GetPath()] = true
+		isSeenByRepositoryPath[repo.GetPath()] = true
 	}
 	return nil
 }
@@ -255,13 +268,6 @@ func validateRepositoryReferences[V any](
 				repoNameOrPath,
 			)
 		}
-	}
-	return nil
-}
-
-func (c Config) validateHeadingOptions() error {
-	if !c.ContentInputs.GroupByRepository && c.ContentInputs.PRListHeading == "" {
-		return fmt.Errorf("%s is required when group-by-repository is false", InputPRListHeading)
 	}
 	return nil
 }

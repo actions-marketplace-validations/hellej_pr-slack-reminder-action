@@ -9,7 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hellej/pr-slack-reminder-action/internal/apiclients/retry"
 	"github.com/hellej/pr-slack-reminder-action/internal/models"
+	"github.com/hellej/pr-slack-reminder-action/testhelpers/loghelpers"
+	"github.com/hellej/pr-slack-reminder-action/testhelpers/retryhelpers"
 )
 
 const testFragmentName = "prs"
@@ -85,7 +88,7 @@ func pullRequestNodeJSON(number int, title string) string {
 }
 
 func TestListOpenPRs(t *testing.T) {
-	withoutRetryDelay(t)
+	retryPolicy, _ := retryhelpers.SkipAndRecordWaits()
 
 	notFoundMessage := "repository owner-one/repo-one not found - check the repository name and permissions"
 
@@ -159,7 +162,7 @@ func TestListOpenPRs(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			transport := &recordingTransport{status: tt.status, responseBody: tt.responseBody}
-			testClient := &client{graphql: graphqlClient{transport: transport}}
+			testClient := &client{graphql: graphqlClient{transport: transport, retryPolicy: retryPolicy}}
 
 			prResults, err := testClient.listOpenPRs(context.Background(), testRepositories)
 
@@ -197,7 +200,7 @@ func TestListOpenPRsMapsNodeToPullRequest(t *testing.T) {
 			`"r0":{"pullRequests":{"nodes":[` + pullRequestNodeJSON(1, "First") + `]}},` +
 			`"r1":{"pullRequests":{"nodes":[]}}}}`,
 	}
-	testClient := &client{graphql: graphqlClient{transport: transport}}
+	testClient := &client{graphql: graphqlClient{transport: transport, retryPolicy: retry.DefaultPolicy()}}
 
 	prResults, err := testClient.listOpenPRs(context.Background(), testRepositories)
 	if err != nil {
@@ -235,7 +238,7 @@ func TestBuildEnrichPRsQuery(t *testing.T) {
 		{Repository: testRepositories[1], Number: 222},
 	}
 
-	query := buildPullRequestsQuery(references, enrichedPullRequestFragment)
+	query := buildPullRequestsQuery(references, enrichedPullRequestFragment(false).selection())
 
 	requiredFragments := []string{
 		"query($owner0:String!,$name0:String!,$num0:Int!,$owner1:String!,$name1:String!,$num1:Int!)",
@@ -243,8 +246,13 @@ func TestBuildEnrichPRsQuery(t *testing.T) {
 		"p0: repository(owner:$owner0,name:$name0){ pullRequest(number:$num0){ ..." + testEnrichFragmentName + " } }",
 		"p1: repository(owner:$owner1,name:$name1){ pullRequest(number:$num1){ ..." + testEnrichFragmentName + " } }",
 		"fragment " + testEnrichFragmentName + " on PullRequest {",
-		"number\n  reviews(first: 100){ nodes { state author { login __typename ... on User { name } } } }",
-		"comments(first: 100){ nodes { createdAt body author { login __typename ... on User { name } } } }",
+		"number mergeable isInMergeQueue\n  " + testReviewsSelection,
+		"comments(last: 100){ nodes { createdAt body author { login __typename ... on User { name } } } }",
+		"reviewThreads(last: 100){ nodes { isResolved comments(last: 1){ nodes { author { login __typename } } } } }",
+		"reviewRequests(first: 100){ nodes { requestedReviewer { __typename ... on User { login } } } }",
+		testReadyForReviewEventSelection,
+		testReviewDismissalsSelection,
+		testLatestOpinionatedReviewsSelection,
 	}
 	for _, fragment := range requiredFragments {
 		if !strings.Contains(query.text, fragment) {
@@ -253,7 +261,7 @@ func TestBuildEnrichPRsQuery(t *testing.T) {
 	}
 
 	forbiddenFragments := []string{
-		"pullRequests(", "labels(", "commits", "headRefOid",
+		"pullRequests(", "Team", "labels(", "commits", "headRefOid",
 		"owner-one", "owner-two", "repo-one", "repo-two", "111", "222",
 	}
 	for _, fragment := range forbiddenFragments {
@@ -320,8 +328,9 @@ func reviewedAndCommentedFixtures(count int, overrides map[int]enrichFixture) ma
 	fixtures := map[int]enrichFixture{}
 	for number := 1; number <= count; number++ {
 		fixtures[number] = enrichFixture{
-			reviews:  []map[string]any{reviewNodeJSON("APPROVED", "approver")},
-			comments: []map[string]any{commentNodeJSON("commenter", "nice", time.Now())},
+			reviews:                  []map[string]any{reviewNodeJSON("APPROVED", "approver")},
+			latestOpinionatedReviews: []map[string]any{reviewNodeJSON("APPROVED", "approver")},
+			comments:                 []map[string]any{commentNodeJSON("commenter", "nice", time.Now())},
 		}
 	}
 	maps.Copy(fixtures, overrides)
@@ -362,7 +371,7 @@ func assertLogins(t *testing.T, label string, collaborators []Collaborator, expe
 }
 
 func TestEnrichPRs(t *testing.T) {
-	withoutRetryDelay(t)
+	retryPolicy, _ := retryhelpers.SkipAndRecordWaits()
 
 	tests := []struct {
 		name             string
@@ -379,6 +388,10 @@ func TestEnrichPRs(t *testing.T) {
 				1: {
 					reviews: []map[string]any{
 						reviewNodeJSON("PENDING", "pending-reviewer"),
+						reviewNodeJSON("APPROVED", "approver"),
+						reviewNodeJSON("CHANGES_REQUESTED", "change-requester"),
+					},
+					latestOpinionatedReviews: []map[string]any{
 						reviewNodeJSON("APPROVED", "approver"),
 						reviewNodeJSON("CHANGES_REQUESTED", "change-requester"),
 					},
@@ -417,10 +430,11 @@ func TestEnrichPRs(t *testing.T) {
 			prCount: 25,
 			fixtureByNumber: reviewedAndCommentedFixtures(25, map[int]enrichFixture{
 				3: {
-					reviews:      []map[string]any{reviewNodeJSON("APPROVED", "approver")},
-					errorType:    "RESOURCE_LIMITS_EXCEEDED",
-					errorPath:    []any{"pullRequest", "comments"},
-					errorMessage: "resource limit exceeded",
+					reviews:                  []map[string]any{reviewNodeJSON("APPROVED", "approver")},
+					latestOpinionatedReviews: []map[string]any{reviewNodeJSON("APPROVED", "approver")},
+					errorType:                "RESOURCE_LIMITS_EXCEEDED",
+					errorPath:                []any{"pullRequest", "comments"},
+					errorMessage:             "resource limit exceeded",
 				},
 			}),
 			expectedRequests: 1,
@@ -502,9 +516,9 @@ func TestEnrichPRs(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			transport := &fakeEnrichTransport{fixtureByNumber: tt.fixtureByNumber}
-			testClient := &client{graphql: graphqlClient{transport: transport}}
+			testClient := &client{graphql: graphqlClient{transport: transport, retryPolicy: retryPolicy}}
 
-			prs, err := testClient.enrichPRsWithReviewInfo(context.Background(), testPRResults(tt.prCount))
+			prs, err := testClient.enrichPRsWithReviewInfo(context.Background(), testPRResults(tt.prCount), false)
 
 			if tt.expectedErrorMsg != "" {
 				if err == nil {
@@ -534,8 +548,8 @@ func TestEnrichPRs(t *testing.T) {
 }
 
 func TestEnrichPRsFieldErrorOnCommentsLosesTheSnooze(t *testing.T) {
-	withoutRetryDelay(t)
-	logOutput := captureLogOutput(t)
+	retryPolicy, _ := retryhelpers.SkipAndRecordWaits()
+	logOutput := loghelpers.CaptureLog(t)
 
 	transport := &fakeEnrichTransport{fixtureByNumber: map[int]enrichFixture{
 		1: {
@@ -545,9 +559,9 @@ func TestEnrichPRsFieldErrorOnCommentsLosesTheSnooze(t *testing.T) {
 			errorMessage: "resource limit exceeded",
 		},
 	}}
-	testClient := &client{graphql: graphqlClient{transport: transport}}
+	testClient := &client{graphql: graphqlClient{transport: transport, retryPolicy: retryPolicy}}
 
-	prs, err := testClient.enrichPRsWithReviewInfo(context.Background(), testPRResults(1))
+	prs, err := testClient.enrichPRsWithReviewInfo(context.Background(), testPRResults(1), false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -567,5 +581,97 @@ func TestEnrichPRsFieldErrorOnCommentsLosesTheSnooze(t *testing.T) {
 		if !strings.Contains(logOutput.String(), expected) {
 			t.Errorf("log output is missing %q, got:\n%s", expected, logOutput.String())
 		}
+	}
+}
+
+func TestEnrichPRsLeavesAFailedPRReadyForReviewAtItsCreationTime(t *testing.T) {
+	createdAt := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	transport := &fakeEnrichTransport{fixtureByNumber: map[int]enrichFixture{
+		1: {
+			errorType:    "NOT_FOUND",
+			errorPath:    []any{"pullRequest"},
+			errorMessage: "Could not resolve to a PullRequest with the number 1.",
+		},
+	}}
+	testClient := &client{graphql: graphqlClient{transport: transport, retryPolicy: retry.DefaultPolicy()}}
+	prResult := PRResult{
+		pr: &PullRequest{Number: 1, CreatedAt: createdAt}, repository: testRepositories[0],
+	}
+
+	prs, err := testClient.enrichPRsWithReviewInfo(context.Background(), []PRResult{prResult}, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if prs[0].FirstReadyForReviewEventAt != nil {
+		t.Errorf("FirstReadyForReviewEventAt = %v, expected nil", *prs[0].FirstReadyForReviewEventAt)
+	}
+	if got := prs[0].ReadyForReviewAt(); !got.Equal(createdAt) {
+		t.Errorf("ReadyForReviewAt() = %v, expected the creation time %v", got, createdAt)
+	}
+}
+
+func TestLogEnrichmentPrintsTheFirstReadyForReviewEventTime(t *testing.T) {
+	tests := []struct {
+		name     string
+		events   []readyForReviewEventNode
+		expected string
+	}{
+		{
+			name:     "PR marked ready for review",
+			events:   []readyForReviewEventNode{{CreatedAt: time.Date(2026, 5, 4, 8, 0, 0, 0, time.UTC)}},
+			expected: "first ready for review: 2026-05-04T08:00:00Z",
+		},
+		{
+			name:     "PR with no ready-for-review event",
+			expected: "first ready for review: never",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logOutput := loghelpers.CaptureLog(t)
+			node := pullRequestNode{
+				ReadyForReviewEvents: connection[readyForReviewEventNode]{Nodes: tt.events},
+			}
+
+			logEnrichment(testRepositories[0], 1, node, nil)
+
+			if !strings.Contains(logOutput.String(), tt.expected) {
+				t.Errorf("log output is missing %q, got:\n%s", tt.expected, logOutput.String())
+			}
+		})
+	}
+}
+
+func TestEnrichPRsMarksOnlyPRsEnrichedWithoutAnErrorAsComplete(t *testing.T) {
+	transport := &fakeEnrichTransport{fixtureByNumber: reviewedAndCommentedFixtures(4, map[int]enrichFixture{
+		2: {
+			errorType:    "RESOURCE_LIMITS_EXCEEDED",
+			errorPath:    []any{"pullRequest", "comments"},
+			errorMessage: "resource limit exceeded",
+		},
+		3: {nullPullRequest: true},
+		4: {
+			errorType:    "NOT_FOUND",
+			errorPath:    []any{"pullRequest"},
+			errorMessage: "Could not resolve to a PullRequest with the number 4.",
+		},
+	})}
+	testClient := &client{graphql: graphqlClient{transport: transport, retryPolicy: retry.DefaultPolicy()}}
+
+	prs, err := testClient.enrichPRsWithReviewInfo(context.Background(), testPRResults(4), false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	completeness := make([]bool, len(prs))
+	for index, pr := range prs {
+		completeness[index] = pr.HasCompleteReviewerInfo
+	}
+	if !reflect.DeepEqual(completeness, []bool{true, false, false, false}) {
+		t.Errorf(
+			"HasCompleteReviewerInfo = %v, expected [true false false false]: "+
+				"clean, field error, null pull request, pull request error", completeness,
+		)
 	}
 }

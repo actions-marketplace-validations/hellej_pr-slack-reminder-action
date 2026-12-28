@@ -5,37 +5,35 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
-	"time"
+
+	"github.com/hellej/pr-slack-reminder-action/internal/apiclients/retry"
 )
 
 const graphqlEndpoint = "https://api.github.com/graphql"
 
 const graphqlUserAgent = "pr-slack-reminder-action"
 
-const graphqlMaxAttempts = 2
-
-// Not a const so that in-package tests can zero it.
-var retryDelay = 1 * time.Second
-
 type graphqlTransport interface {
 	Post(ctx context.Context, body []byte) (status int, responseBody json.RawMessage, err error)
 }
 
 type httpGraphQLTransport struct {
+	endpoint   string
 	token      string
 	httpClient *http.Client
 }
 
 func newHTTPGraphQLTransport(token string) httpGraphQLTransport {
-	return httpGraphQLTransport{token: token, httpClient: &http.Client{}}
+	return httpGraphQLTransport{endpoint: graphqlEndpoint, token: token, httpClient: &http.Client{}}
 }
 
 func (t httpGraphQLTransport) Post(ctx context.Context, body []byte) (int, json.RawMessage, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, graphqlEndpoint, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -57,7 +55,8 @@ func (t httpGraphQLTransport) Post(ctx context.Context, body []byte) (int, json.
 }
 
 type graphqlClient struct {
-	transport graphqlTransport
+	transport   graphqlTransport
+	retryPolicy retry.Policy
 }
 
 type graphqlRequest struct {
@@ -108,6 +107,16 @@ type fieldError struct {
 
 func (e fieldError) Error() string {
 	return fmt.Sprintf("field error on %s: %s", formatPath(e.path), describeError(e.errorType, e.message))
+}
+
+const forbiddenErrorType = "FORBIDDEN"
+
+// Matches a field error GitHub typed FORBIDDEN, such as a token lacking checks: read gets on
+// statusCheckRollup in a private repository.
+var ErrForbidden = errors.New("GitHub answered FORBIDDEN")
+
+func (e fieldError) Is(target error) bool {
+	return target == ErrForbidden && e.errorType == forbiddenErrorType
 }
 
 type queryError struct {
@@ -192,49 +201,32 @@ func decodeData(data json.RawMessage, out any) error {
 	return nil
 }
 
-type attempt struct {
-	response  graphqlResponse
-	err       error
-	retryable bool
-}
-
 func (c graphqlClient) postWithRetry(ctx context.Context, requestBody []byte) (graphqlResponse, error) {
-	for attemptNumber := 1; ; attemptNumber++ {
-		result := c.post(ctx, requestBody)
-		if result.err == nil {
-			return result.response, nil
-		}
-		if !result.retryable || attemptNumber == graphqlMaxAttempts {
-			return graphqlResponse{}, result.err
-		}
-		select {
-		case <-ctx.Done():
-			return graphqlResponse{}, transportError{err: ctx.Err()}
-		case <-time.After(retryDelay):
-		}
-	}
+	return retry.TransientFailures(ctx, c.retryPolicy, "GraphQL", func(attemptCtx context.Context) retry.AttemptResult[graphqlResponse] {
+		return c.post(attemptCtx, requestBody)
+	})
 }
 
-func (c graphqlClient) post(ctx context.Context, requestBody []byte) attempt {
+func (c graphqlClient) post(ctx context.Context, requestBody []byte) retry.AttemptResult[graphqlResponse] {
 	status, responseBody, err := c.transport.Post(ctx, requestBody)
 	if err != nil {
-		return attempt{err: transportError{status: status, err: err}, retryable: true}
+		return retry.AttemptResult[graphqlResponse]{Err: transportError{status: status, err: err}, Transient: true}
 	}
 	if status != http.StatusOK {
-		return attempt{
-			err:       transportError{status: status, err: fmt.Errorf("unexpected response: %s", responseBody)},
-			retryable: status >= http.StatusInternalServerError || status == http.StatusTooManyRequests,
+		return retry.AttemptResult[graphqlResponse]{
+			Err:       transportError{status: status, err: fmt.Errorf("unexpected response: %s", responseBody)},
+			Transient: status >= http.StatusInternalServerError || status == http.StatusTooManyRequests,
 		}
 	}
 
 	var response graphqlResponse
 	if err := json.Unmarshal(responseBody, &response); err != nil {
-		return attempt{
-			err:       transportError{status: status, err: fmt.Errorf("unparseable response: %w", err)},
-			retryable: true,
+		return retry.AttemptResult[graphqlResponse]{
+			Err:       transportError{status: status, err: fmt.Errorf("unparseable response: %w", err)},
+			Transient: true,
 		}
 	}
-	return attempt{response: response}
+	return retry.AttemptResult[graphqlResponse]{Value: response}
 }
 
 // GitHub decides the order of the errors array, so the returned hard error is the most severe

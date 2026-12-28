@@ -1,6 +1,8 @@
 package main_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -9,10 +11,12 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-github/v78/github"
 	main "github.com/hellej/pr-slack-reminder-action/cmd/pr-slack-reminder"
 	"github.com/hellej/pr-slack-reminder-action/internal/config"
+	"github.com/hellej/pr-slack-reminder-action/internal/state"
 	"github.com/hellej/pr-slack-reminder-action/testhelpers"
 	"github.com/hellej/pr-slack-reminder-action/testhelpers/mockgithubclient"
 	"github.com/hellej/pr-slack-reminder-action/testhelpers/mockslackclient"
@@ -89,6 +93,7 @@ func TestPostModeCanvasRefresh(t *testing.T) {
 					MergedPRs: canvasTestMergedPRs(),
 				}),
 				mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+				false,
 			)
 
 			if err != nil {
@@ -104,9 +109,9 @@ func TestPostModeCanvasRefresh(t *testing.T) {
 			}
 			markdown := mockSlackAPI.ReplacedCanvas.Markdown
 			assertCanvasContains(t, markdown,
-				"## Open\n", "## WIP\n", "## Merged\n",
+				"## 👀 Waiting for review\n", "## 🔧 WIP\n", "## 🚀 Merged\n",
 				"Open PR one", "Open PR two", "Draft PR one",
-				"**[Merged PR two]", "_merged 2 hours ago_ by Bob 🚀",
+				"**[Merged PR two]", "_merged 2 hours ago_ by Bob\n",
 			)
 			if strings.Index(markdown, "Merged PR two") > strings.Index(markdown, "Merged PR one") {
 				t.Errorf("Expected the newest merge first on the canvas, got:\n%s", markdown)
@@ -114,19 +119,19 @@ func TestPostModeCanvasRefresh(t *testing.T) {
 			if !canvasFooterLine.MatchString(markdown) {
 				t.Errorf("Expected an updated-at footer line on the canvas, got:\n%s", markdown)
 			}
-			if tc.groupByRepository && !strings.Contains(markdown, "### [test-org/test-repo]") {
+			if tc.groupByRepository && !strings.Contains(markdown, "### [test-repo](https://github.com/test-org/test-repo/pulls)") {
 				t.Errorf("Expected a repository sub-heading on the canvas, got:\n%s", markdown)
 			}
 
 			if mockSlackAPI.SentMessage.Blocks.SomePRItemContainsText("Draft PR one") {
 				t.Error("Expected the draft PR to be left out of the reminder message")
 			}
-			if mockSlackAPI.SentMessage.Blocks.SomePRItemContainsText("Merged PR two") {
-				t.Error("Expected a merged PR to be left out of the reminder message")
+			if !mockSlackAPI.SentMessage.Blocks.SomePRItemContainsText("Merged PR two") {
+				t.Error("Expected the merged PR in the reminder message too")
 			}
-			if mockSlackAPI.SentMessage.Blocks.GetPRCount() != 2 {
+			if mockSlackAPI.SentMessage.Blocks.GetPRCount() != 4 {
 				t.Errorf(
-					"Expected 2 PRs in the reminder message, got %d",
+					"Expected 2 open and 2 merged PRs in the reminder message, got %d",
 					mockSlackAPI.SentMessage.Blocks.GetPRCount(),
 				)
 			}
@@ -146,7 +151,7 @@ func TestPostModeCanvasReportsCappedFetch(t *testing.T) {
 			name:         "more drafts than the draft fetch cap",
 			openPRCount:  1,
 			draftPRCount: 16,
-			expectedNote: "_Fetch limited to the newest 15 WIP PRs_",
+			expectedNote: "_Fetch limited to the newest 10 WIP PRs_",
 		},
 		{
 			name:         "more open PRs than the open PR fetch cap",
@@ -177,6 +182,7 @@ func TestPostModeCanvasReportsCappedFetch(t *testing.T) {
 			err := main.Run(
 				mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{PRs: prs}),
 				mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+				false,
 			)
 
 			if err != nil {
@@ -197,10 +203,11 @@ func TestPostModeCanvasIsNotRefreshedWhenFetchFails(t *testing.T) {
 	err := main.Run(
 		mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
 			PRs:                   canvasTestPRs(),
-			ListPRsResponseStatus: 500,
+			ListPRsResponseStatus: 403,
 			PRServiceError:        errors.New("unable to fetch PRs"),
 		}),
 		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
 	)
 
 	if err == nil {
@@ -212,47 +219,67 @@ func TestPostModeCanvasIsNotRefreshedWhenFetchFails(t *testing.T) {
 	if !strings.Contains(err.Error(), "error fetching pull requests") {
 		t.Errorf("Expected the fetch error to be reported, got: %v", err)
 	}
-	// The canvas refresh retries the fetch and fails on it too, so it reports its own failure.
-	if !strings.Contains(err.Error(), "PR tracker canvas refresh failed") {
-		t.Errorf("Expected the canvas failure to be reported, got: %v", err)
+	if mockSlackAPI.SentMessage.ChannelID != "" {
+		t.Error("Expected no message to be sent when the PR fetch failed")
 	}
 }
 
-// Update mode's canvas fetch is its own attempt: it can fail while the state-tracked message
-// update succeeds, and a failed fetch must never wipe the canvas.
-func TestUpdateModeCanvasIsNotRefreshedWhenFetchFails(t *testing.T) {
-	testhelpers.SetTestEnvironment(t, testhelpers.GetDefaultConfigMinimal(), &map[string]any{
-		config.InputRunMode:             config.RunModeUpdate,
-		config.InputPRTrackerCanvasLink: testCanvasLink,
-	})
-
-	trackedPR := getTestPR(GetTestPROptions{Number: 1, Title: "Tracked open PR", AuthorLogin: "alice"})
-	mockState := getTestState(GetTestStateOptions{PRNumbers: []int{1}})
-
-	mockSlackAPI := mockslackclient.GetMockSlackAPI(mockslackclient.MockSlackClientOptions{})
-	err := main.Run(
-		mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
-			PRsByNumber:            map[int]*github.PullRequest{1: trackedPR},
-			PRs:                    []*github.PullRequest{trackedPR},
-			MockStateForUpdateMode: &mockState,
-			// Only the open PR listing fails, so the message update still goes through.
-			ListPRsResponseStatus: 500,
-			PRServiceError:        errors.New("unable to fetch PRs"),
-		}),
-		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
-	)
-
-	if err == nil {
-		t.Fatal("Expected Run to fail when the canvas PR fetch fails")
+// Both surfaces are rendered off the one open PR fetch, so a failed fetch ends the run before
+// either is touched. Editing or deleting a message the run cannot rebuild is worse than leaving
+// yesterday's standing.
+func TestUpdateModeOpenPRFetchFailureStopsTheRun(t *testing.T) {
+	testCases := []struct {
+		name       string
+		canvasLink string
+	}{
+		{name: "canvas enabled", canvasLink: testCanvasLink},
+		{name: "canvas disabled"},
 	}
-	if !strings.Contains(err.Error(), "canvas") {
-		t.Errorf("Expected the error to name the canvas, got: %v", err)
-	}
-	if mockSlackAPI.ReplacedCanvas.Called {
-		t.Error("Expected the canvas not to be refreshed when the canvas PR fetch failed")
-	}
-	if !mockSlackAPI.UpdatedMessage.Blocks.SomePRItemContainsText("Tracked open PR") {
-		t.Error("Expected the reminder message to be updated anyway")
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateFilePath := filepath.Join(t.TempDir(), stateFileName)
+			testhelpers.SetTestEnvironment(t, testhelpers.GetDefaultConfigMinimal(), &map[string]any{
+				config.InputRunMode:             config.RunModeUpdate,
+				config.InputPRTrackerCanvasLink: tc.canvasLink,
+				config.EnvStateFilePath:         stateFilePath,
+			})
+
+			trackedPR := getTestPR(GetTestPROptions{Number: 1, Title: "Tracked open PR", AuthorLogin: "alice"})
+			mockState := getTestState(GetTestStateOptions{PRNumbers: []int{1}})
+
+			mockSlackAPI := mockslackclient.GetMockSlackAPI(mockslackclient.MockSlackClientOptions{})
+			err := main.Run(
+				mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
+					PRsByNumber:           map[int]*github.PullRequest{1: trackedPR},
+					PRs:                   []*github.PullRequest{trackedPR},
+					MockPreviousState:     &mockState,
+					ListPRsResponseStatus: 403,
+					PRServiceError:        errors.New("unable to fetch PRs"),
+				}),
+				mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+				false,
+			)
+
+			if err == nil {
+				t.Fatal("Expected Run to fail when the open PR fetch fails")
+			}
+			if !strings.Contains(err.Error(), "error fetching pull requests") {
+				t.Errorf("Expected the fetch error to be reported, got: %v", err)
+			}
+			if mockSlackAPI.ReplacedCanvas.Called {
+				t.Error("Expected no canvas write when the open PR fetch failed")
+			}
+			if mockSlackAPI.UpdatedMessage.ChannelID != "" {
+				t.Error("Expected the Slack message not to be updated when the open PR fetch failed")
+			}
+			if mockSlackAPI.DeletedMessage.ChannelID != "" {
+				t.Error("Expected the Slack message not to be deleted when the open PR fetch failed")
+			}
+			if _, statErr := os.Stat(stateFilePath); !os.IsNotExist(statErr) {
+				t.Errorf("Expected no state file at %s, got: %v", stateFilePath, statErr)
+			}
+		})
 	}
 }
 
@@ -266,6 +293,7 @@ func TestPostModeCanvasIsRefreshedWhenNoPRsAreFound(t *testing.T) {
 	err := main.Run(
 		mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{}),
 		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
 	)
 
 	if err != nil {
@@ -292,6 +320,7 @@ func TestCanvasIsNotRefreshedWhenLinkIsUnset(t *testing.T) {
 			PRs: canvasTestPRs(),
 		}),
 		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
 	)
 
 	if err != nil {
@@ -302,8 +331,8 @@ func TestCanvasIsNotRefreshedWhenLinkIsUnset(t *testing.T) {
 	}
 }
 
-// Update mode's message is state-tracked while its canvas shows what is open right now,
-// so the two fetches carry deliberately different PRs here.
+// Both surfaces read the open fetch, and only the canvas shows drafts, so the two carry
+// deliberately different PRs here.
 func TestUpdateModeCanvasShowsCurrentlyOpenPRs(t *testing.T) {
 	testhelpers.SetTestEnvironment(t, testhelpers.GetDefaultConfigMinimal(), &map[string]any{
 		config.InputRunMode:             config.RunModeUpdate,
@@ -323,12 +352,13 @@ func TestUpdateModeCanvasShowsCurrentlyOpenPRs(t *testing.T) {
 	mockSlackAPI := mockslackclient.GetMockSlackAPI(mockslackclient.MockSlackClientOptions{})
 	err := main.Run(
 		mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
-			PRsByNumber:            map[int]*github.PullRequest{1: trackedOpenPR, 2: trackedMergedPR},
-			PRs:                    []*github.PullRequest{trackedOpenPR, untrackedOpenPR, untrackedDraftPR},
-			MergedPRs:              canvasTestMergedPRs(),
-			MockStateForUpdateMode: &mockState,
+			PRsByNumber:       map[int]*github.PullRequest{1: trackedOpenPR, 2: trackedMergedPR},
+			PRs:               []*github.PullRequest{trackedOpenPR, untrackedOpenPR, untrackedDraftPR},
+			MergedPRs:         canvasTestMergedPRs(),
+			MockPreviousState: &mockState,
 		}),
 		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
 	)
 
 	if err != nil {
@@ -348,11 +378,14 @@ func TestUpdateModeCanvasShowsCurrentlyOpenPRs(t *testing.T) {
 	if !updatedMessage.SomePRItemContainsText("Tracked merged PR") {
 		t.Error("Expected the state-tracked merged PR in the updated message")
 	}
-	if updatedMessage.SomePRItemContainsText("Untracked open PR") {
-		t.Error("Expected an open PR that is not in state to stay out of the updated message")
+	if !updatedMessage.SomePRItemContainsText("Untracked open PR") {
+		t.Error("Expected an open PR that is not in state in the updated message")
 	}
-	if updatedMessage.SomePRItemContainsText("Merged PR one") {
-		t.Error("Expected a searched merged PR to stay out of the updated message")
+	if !updatedMessage.SomePRItemContainsText("Merged PR one") {
+		t.Error("Expected a searched merged PR in the updated message")
+	}
+	if updatedMessage.SomePRItemContainsText("Untracked draft PR") {
+		t.Error("Expected a draft PR to stay out of the updated message")
 	}
 }
 
@@ -378,6 +411,7 @@ func TestCanvasLeavesOutMergesOlderThanTheWindow(t *testing.T) {
 			},
 		}),
 		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
 	)
 
 	if err != nil {
@@ -412,6 +446,7 @@ func TestCanvasAppliesRepositoryFiltersToMergedPRs(t *testing.T) {
 			},
 		}),
 		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
 	)
 
 	if err != nil {
@@ -435,6 +470,7 @@ func TestCanvasIsWrittenWhenTheMergedFetchFails(t *testing.T) {
 			MergedPRsSearchError: errors.New("unable to search merged PRs"),
 		}),
 		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
 	)
 
 	if err == nil {
@@ -469,6 +505,7 @@ func TestCanvasAndMessageFailuresAreIsolated(t *testing.T) {
 				PRs: canvasTestPRs(),
 			}),
 			mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+			false,
 		)
 
 		if err == nil {
@@ -501,6 +538,7 @@ func TestCanvasAndMessageFailuresAreIsolated(t *testing.T) {
 				PRs: canvasTestPRs(),
 			}),
 			mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+			false,
 		)
 
 		if err == nil {
@@ -528,6 +566,7 @@ func TestCanvasAndMessageFailuresAreIsolated(t *testing.T) {
 				PRs: canvasTestPRs(),
 			}),
 			mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+			false,
 		)
 
 		if err == nil {
@@ -540,6 +579,294 @@ func TestCanvasAndMessageFailuresAreIsolated(t *testing.T) {
 			t.Errorf("Expected the canvas error to be reported, got: %v", err)
 		}
 	})
+}
+
+// A post run with the canvas on, returning the state it saved. Post mode loads no state, so it
+// always writes the canvas: its saved hash is the hash of what is on the canvas now.
+func runPostModeAndLoadSavedState(t *testing.T, prs []*github.PullRequest) state.State {
+	t.Helper()
+	stateFilePath := filepath.Join(t.TempDir(), stateFileName)
+	testhelpers.SetTestEnvironment(t, testhelpers.GetDefaultConfigMinimal(), &map[string]any{
+		config.InputPRTrackerCanvasLink: testCanvasLink,
+		config.EnvStateFilePath:         stateFilePath,
+	})
+
+	mockSlackAPI := mockslackclient.GetMockSlackAPI(mockslackclient.MockSlackClientOptions{})
+	err := main.Run(
+		mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
+			PRs:       prs,
+			MergedPRs: canvasTestMergedPRs(),
+		}),
+		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
+	)
+	if err != nil {
+		t.Fatalf("Expected the post run to succeed, got error: %v", err)
+	}
+	if !mockSlackAPI.ReplacedCanvas.Called {
+		t.Fatal("Expected the post run to write the canvas")
+	}
+
+	var savedState state.State
+	if loadErr := testhelpers.LoadJSONFromFile(stateFilePath, &savedState); loadErr != nil {
+		t.Fatalf("Failed to load the state saved by the post run: %v", loadErr)
+	}
+	if savedState.LastWrittenCanvasMarkdownHash == "" {
+		t.Fatal("Expected the post run to save the hash of what it put on the canvas")
+	}
+	return savedState
+}
+
+// The saved hash has to be the hash of the markdown that was written, footer timestamp aside.
+// A hash taken from a separately built Content would let the two drift, and the next run would
+// then skip a write the canvas needs. The long-idle draft is the case where they drift: a zero
+// "now" keeps it on the canvas, and its row wording no longer moves with age.
+func TestPostModeSavesTheHashOfTheWrittenCanvasMarkdown(t *testing.T) {
+	stateFilePath := filepath.Join(t.TempDir(), stateFileName)
+	testhelpers.SetTestEnvironment(t, testhelpers.GetDefaultConfigMinimal(), &map[string]any{
+		config.InputPRTrackerCanvasLink: testCanvasLink,
+		config.EnvStateFilePath:         stateFilePath,
+	})
+	longIdleDraftPR := getTestPR(GetTestPROptions{
+		Number: 4, Title: "Draft PR two", AuthorLogin: "dave", AgeHours: 10,
+		Draft: github.Ptr(true), UpdatedDaysAgo: 100,
+	})
+
+	mockSlackAPI := mockslackclient.GetMockSlackAPI(mockslackclient.MockSlackClientOptions{})
+	err := main.Run(
+		mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
+			PRs:       append(canvasTestPRs(), longIdleDraftPR),
+			MergedPRs: canvasTestMergedPRs(),
+		}),
+		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
+	)
+
+	if err != nil {
+		t.Fatalf("Expected Run to succeed, got error: %v", err)
+	}
+	assertCanvasDoesNotContain(t, mockSlackAPI.ReplacedCanvas.Markdown, "Draft PR two")
+
+	markdownWithZeroedFooter := canvasFooterLine.ReplaceAllString(
+		mockSlackAPI.ReplacedCanvas.Markdown, "_Updated 0001-01-01 00:00 UTC_",
+	)
+	digest := sha256.Sum256([]byte(markdownWithZeroedFooter))
+	expectedHash := hex.EncodeToString(digest[:])
+
+	var savedState state.State
+	if loadErr := testhelpers.LoadJSONFromFile(stateFilePath, &savedState); loadErr != nil {
+		t.Fatalf("Failed to load the saved state file: %v", loadErr)
+	}
+	if savedState.LastWrittenCanvasMarkdownHash != expectedHash {
+		t.Errorf(
+			"Expected the hash of the written markdown %s, got %s",
+			expectedHash, savedState.LastWrittenCanvasMarkdownHash,
+		)
+	}
+}
+
+// An update run whose canvas markdown is what is already on the canvas, using the state a post
+// run saved as the seed. The Slack canvas client mis-merges a replace that lands while someone
+// has the canvas open, so a write that would change nothing is worth skipping.
+func TestUpdateModeSkipsTheCanvasWriteWhenTheContentIsUnchanged(t *testing.T) {
+	prs := canvasTestPRs()
+	seedState := runPostModeAndLoadSavedState(t, prs)
+
+	stateFilePath := filepath.Join(t.TempDir(), stateFileName)
+	testhelpers.SetTestEnvironment(t, testhelpers.GetDefaultConfigMinimal(), &map[string]any{
+		config.InputRunMode:             config.RunModeUpdate,
+		config.InputPRTrackerCanvasLink: testCanvasLink,
+		config.EnvStateFilePath:         stateFilePath,
+	})
+
+	mockSlackAPI := mockslackclient.GetMockSlackAPI(mockslackclient.MockSlackClientOptions{})
+	err := main.Run(
+		mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
+			PRs:               prs,
+			PRsByNumber:       map[int]*github.PullRequest{1: prs[0], 2: prs[1]},
+			MergedPRs:         canvasTestMergedPRs(),
+			MockPreviousState: &seedState,
+		}),
+		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
+	)
+
+	if err != nil {
+		t.Fatalf("Expected Run to succeed, got error: %v", err)
+	}
+	if mockSlackAPI.ReplacedCanvas.Called {
+		t.Errorf(
+			"Expected no canvas write when the content is unchanged, got:\n%s",
+			mockSlackAPI.ReplacedCanvas.Markdown,
+		)
+	}
+	var savedState state.State
+	if loadErr := testhelpers.LoadJSONFromFile(stateFilePath, &savedState); loadErr != nil {
+		t.Fatalf("Failed to load the saved state file: %v", loadErr)
+	}
+	if savedState.LastWrittenCanvasMarkdownHash != seedState.LastWrittenCanvasMarkdownHash {
+		t.Errorf(
+			"Expected the saved hash to stay %s, got %s",
+			seedState.LastWrittenCanvasMarkdownHash, savedState.LastWrittenCanvasMarkdownHash,
+		)
+	}
+}
+
+func TestUpdateModeWritesTheCanvasWhenTheSeededHashDoesNotMatch(t *testing.T) {
+	prs := canvasTestPRs()
+	seedFromSamePRs := runPostModeAndLoadSavedState(t, prs)
+	seedWithoutHash := getTestState(GetTestStateOptions{PRNumbers: []int{1, 2}})
+
+	testCases := []struct {
+		name      string
+		seedState state.State
+		prs       []*github.PullRequest
+	}{
+		{
+			name:      "the canvas content changed since the seeded run",
+			seedState: seedFromSamePRs,
+			prs: append(prs, getTestPR(GetTestPROptions{
+				Number: 4, Title: "Open PR three", AuthorLogin: "dave", AgeHours: 7,
+			})),
+		},
+		{
+			name:      "the seeded state carries no hash",
+			seedState: seedWithoutHash,
+			prs:       prs,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateFilePath := filepath.Join(t.TempDir(), stateFileName)
+			testhelpers.SetTestEnvironment(t, testhelpers.GetDefaultConfigMinimal(), &map[string]any{
+				config.InputRunMode:             config.RunModeUpdate,
+				config.InputPRTrackerCanvasLink: testCanvasLink,
+				config.EnvStateFilePath:         stateFilePath,
+			})
+			seedState := tc.seedState
+
+			mockSlackAPI := mockslackclient.GetMockSlackAPI(mockslackclient.MockSlackClientOptions{})
+			err := main.Run(
+				mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
+					PRs:               tc.prs,
+					PRsByNumber:       map[int]*github.PullRequest{1: prs[0], 2: prs[1]},
+					MergedPRs:         canvasTestMergedPRs(),
+					MockPreviousState: &seedState,
+				}),
+				mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+				false,
+			)
+
+			if err != nil {
+				t.Fatalf("Expected Run to succeed, got error: %v", err)
+			}
+			if !mockSlackAPI.ReplacedCanvas.Called {
+				t.Error("Expected the canvas to be written")
+			}
+			var savedState state.State
+			if loadErr := testhelpers.LoadJSONFromFile(stateFilePath, &savedState); loadErr != nil {
+				t.Fatalf("Failed to load the saved state file: %v", loadErr)
+			}
+			if savedState.LastWrittenCanvasMarkdownHash == tc.seedState.LastWrittenCanvasMarkdownHash {
+				t.Errorf(
+					"Expected the saved hash to be the written content's, got the seeded %s",
+					savedState.LastWrittenCanvasMarkdownHash,
+				)
+			}
+			if savedState.LastWrittenCanvasMarkdownHash == "" {
+				t.Error("Expected the written content's hash to be saved")
+			}
+		})
+	}
+}
+
+// Dropping the hash on a run that wrote nothing would make the next run rewrite the canvas.
+// A run with the canvas disabled is such a run: it writes nothing and carries the seeded hash.
+func TestUpdateModeCarriesTheSeededHashWhenNothingIsWritten(t *testing.T) {
+	prs := canvasTestPRs()
+	seedState := runPostModeAndLoadSavedState(t, prs)
+
+	stateFilePath := filepath.Join(t.TempDir(), stateFileName)
+	testhelpers.SetTestEnvironment(t, testhelpers.GetDefaultConfigMinimal(), &map[string]any{
+		config.InputRunMode:             config.RunModeUpdate,
+		config.InputPRTrackerCanvasLink: "",
+		config.EnvStateFilePath:         stateFilePath,
+	})
+
+	seedStateForRun := seedState
+
+	mockSlackAPI := mockslackclient.GetMockSlackAPI(mockslackclient.MockSlackClientOptions{})
+	err := main.Run(
+		mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
+			PRs:               prs,
+			PRsByNumber:       map[int]*github.PullRequest{1: prs[0], 2: prs[1]},
+			MergedPRs:         canvasTestMergedPRs(),
+			MockPreviousState: &seedStateForRun,
+		}),
+		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
+	)
+
+	if err != nil {
+		t.Fatalf("Expected Run to succeed, got error: %v", err)
+	}
+	if mockSlackAPI.ReplacedCanvas.Called {
+		t.Error("Expected no canvas write")
+	}
+	var savedState state.State
+	if loadErr := testhelpers.LoadJSONFromFile(stateFilePath, &savedState); loadErr != nil {
+		t.Fatalf("Failed to load the saved state file: %v", loadErr)
+	}
+	if savedState.LastWrittenCanvasMarkdownHash != seedState.LastWrittenCanvasMarkdownHash {
+		t.Errorf(
+			"Expected the saved hash to stay the seeded %s, got %s",
+			seedState.LastWrittenCanvasMarkdownHash, savedState.LastWrittenCanvasMarkdownHash,
+		)
+	}
+}
+
+// Recording a failed write as applied would leave the canvas stale until its content changes again.
+func TestUpdateModeKeepsTheSeededHashWhenTheCanvasWriteFails(t *testing.T) {
+	prs := canvasTestPRs()
+	seedState := runPostModeAndLoadSavedState(t, prs)
+
+	stateFilePath := filepath.Join(t.TempDir(), stateFileName)
+	testhelpers.SetTestEnvironment(t, testhelpers.GetDefaultConfigMinimal(), &map[string]any{
+		config.InputRunMode:             config.RunModeUpdate,
+		config.InputPRTrackerCanvasLink: testCanvasLink,
+		config.EnvStateFilePath:         stateFilePath,
+	})
+
+	mockSlackAPI := mockslackclient.GetMockSlackAPI(mockslackclient.MockSlackClientOptions{
+		ReplaceCanvasError: errors.New("canvas_not_found"),
+	})
+	err := main.Run(
+		mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
+			PRs: append(prs, getTestPR(GetTestPROptions{
+				Number: 4, Title: "Open PR three", AuthorLogin: "dave", AgeHours: 7,
+			})),
+			PRsByNumber:       map[int]*github.PullRequest{1: prs[0], 2: prs[1]},
+			MergedPRs:         canvasTestMergedPRs(),
+			MockPreviousState: &seedState,
+		}),
+		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
+	)
+
+	if err == nil {
+		t.Fatal("Expected Run to fail when the canvas write fails")
+	}
+	var savedState state.State
+	if loadErr := testhelpers.LoadJSONFromFile(stateFilePath, &savedState); loadErr != nil {
+		t.Fatalf("Failed to load the saved state file: %v", loadErr)
+	}
+	if savedState.LastWrittenCanvasMarkdownHash != seedState.LastWrittenCanvasMarkdownHash {
+		t.Errorf(
+			"Expected the saved hash to stay the seeded %s, got %s",
+			seedState.LastWrittenCanvasMarkdownHash, savedState.LastWrittenCanvasMarkdownHash,
+		)
+	}
 }
 
 // Turning the canvas on switches drafts into the fetch. They must reach the canvas only,
@@ -557,6 +884,7 @@ func TestCanvasDoesNotChangeMessageBlocks(t *testing.T) {
 				PRs: canvasTestPRs(),
 			}),
 			mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+			false,
 		)
 		if err != nil {
 			t.Fatalf("Expected Run to succeed, got error: %v", err)
@@ -566,15 +894,11 @@ func TestCanvasDoesNotChangeMessageBlocks(t *testing.T) {
 		if readErr != nil {
 			t.Fatalf("Failed to read sent Slack blocks: %v", readErr)
 		}
-		// The file holds one entry per sent message, each entry the message's block array.
-		var sentMessages [][]json.RawMessage
-		if unmarshalErr := json.Unmarshal(sentBlocks, &sentMessages); unmarshalErr != nil {
+		var sentBlockArray []json.RawMessage
+		if unmarshalErr := json.Unmarshal(sentBlocks, &sentBlockArray); unmarshalErr != nil {
 			t.Fatalf("Failed to parse sent Slack blocks: %v", unmarshalErr)
 		}
-		if len(sentMessages) != 1 {
-			t.Fatalf("Expected exactly one sent message, got %d", len(sentMessages))
-		}
-		return sentMessages[0]
+		return sentBlockArray
 	}
 
 	blocksWithoutCanvas := runAndGetSentBlocks(t, "")
@@ -593,5 +917,72 @@ func TestCanvasDoesNotChangeMessageBlocks(t *testing.T) {
 				index, blockWithoutCanvas, blocksWithCanvas[index],
 			)
 		}
+	}
+}
+
+// The merged PRs are fetched whatever the canvas setting is, and with no canvas to write they
+// reach nothing this run renders. A failed search is therefore logged and left at that.
+func TestMergedPRFetchFailureDoesNotFailACanvasDisabledRun(t *testing.T) {
+	testhelpers.SetTestEnvironment(t, testhelpers.GetDefaultConfigMinimal(), nil)
+	recording := mockgithubclient.FetchRecording{}
+
+	mockSlackAPI := mockslackclient.GetMockSlackAPI(mockslackclient.MockSlackClientOptions{})
+	err := main.Run(
+		mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
+			PRs:                  canvasTestPRs(),
+			MergedPRs:            canvasTestMergedPRs(),
+			MergedPRsSearchError: errors.New("unable to search merged PRs"),
+			Recording:            &recording,
+		}),
+		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
+	)
+
+	if err != nil {
+		t.Fatalf("Expected Run to succeed, got error: %v", err)
+	}
+	if recording.MergedPRFetches == 0 {
+		t.Error("Expected the merged PRs to be searched with the canvas disabled")
+	}
+	if mockSlackAPI.SentMessage.Blocks.GetPRCount() != 2 {
+		t.Errorf(
+			"Expected the reminder message to be sent anyway, got %d PRs in it",
+			mockSlackAPI.SentMessage.Blocks.GetPRCount(),
+		)
+	}
+}
+
+// The canvas goldens set only CreatedAt, so they can't tell ready-for-review time from creation.
+func TestCanvasCountsOpenPRAgeFromTheReadyForReviewTime(t *testing.T) {
+	testhelpers.SetTestEnvironment(t, testhelpers.GetDefaultConfigMinimal(), &map[string]any{
+		config.InputPRTrackerCanvasLink: testCanvasLink,
+		config.InputOldPRThresholdHours: 12,
+	})
+
+	mockSlackAPI := mockslackclient.GetMockSlackAPI(mockslackclient.MockSlackClientOptions{})
+	err := main.Run(
+		mockgithubclient.MakeMockGitHubClientGetter(mockgithubclient.MockGitHubClientOptions{
+			PRs: []*github.PullRequest{
+				getTestPR(GetTestPROptions{
+					Number: 1, Title: "Long-lived draft marked ready", AuthorLogin: "alice", AgeHours: 72,
+				}),
+				getTestPR(GetTestPROptions{
+					Number: 2, Title: "Never a draft", AuthorLogin: "bob", AgeHours: 96,
+				}),
+			},
+			FirstReadyForReviewEventAtByPRNumber: map[int]time.Time{1: now.Add(-3 * time.Hour)},
+		}),
+		mockslackclient.MakeSlackClientGetter(mockSlackAPI),
+		false,
+	)
+
+	if err != nil {
+		t.Fatalf("Expected Run to succeed, got error: %v", err)
+	}
+	markdown := mockSlackAPI.ReplacedCanvas.Markdown
+	assertCanvasContains(t, markdown, "Long-lived draft marked ready]", "_3 hours ago_", "🚨 `4 days old`")
+	assertCanvasDoesNotContain(t, markdown, "3 days")
+	if strings.Index(markdown, "Never a draft") > strings.Index(markdown, "Long-lived draft marked ready") {
+		t.Errorf("Expected the PR waiting longest for review first, got:\n%s", markdown)
 	}
 }

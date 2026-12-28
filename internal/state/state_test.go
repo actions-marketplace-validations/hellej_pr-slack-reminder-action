@@ -6,14 +6,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hellej/pr-slack-reminder-action/internal/apiclients/githubclient"
-	"github.com/hellej/pr-slack-reminder-action/internal/apiclients/slackclient"
+	"github.com/hellej/pr-slack-reminder-action/internal/mergestats"
 	"github.com/hellej/pr-slack-reminder-action/internal/models"
-	"github.com/hellej/pr-slack-reminder-action/internal/prparser"
+	"github.com/hellej/pr-slack-reminder-action/internal/prview"
+	"github.com/hellej/pr-slack-reminder-action/internal/utilities"
 )
 
 func LoadFromFile(filePath string) (*State, error) {
@@ -30,36 +33,32 @@ func LoadFromFile(filePath string) (*State, error) {
 	return &state, nil
 }
 
-func setupReadOnlyDir(t *testing.T) string {
+// A regular file as a parent fails MkdirAll, also for root.
+func pathBelowARegularFile(t *testing.T) string {
 	t.Helper()
-	if os.Getuid() == 0 {
-		t.Skip("Test requires non-root user to fail file write")
+	regularFile := filepath.Join(t.TempDir(), "regular-file")
+	if err := os.WriteFile(regularFile, nil, 0644); err != nil {
+		t.Fatalf("Failed to create regular file: %v", err)
 	}
-
-	tempDir := t.TempDir()
-	readOnlyDir := filepath.Join(tempDir, "readonly")
-	if err := os.Mkdir(readOnlyDir, 0555); err != nil {
-		t.Fatalf("Failed to create read-only directory: %v", err)
-	}
-	return readOnlyDir
+	return filepath.Join(regularFile, "nested", "file.json")
 }
 
 func createTestState() State {
 	return State{
-		SchemaVersion: CurrentSchemaVersion,
-		CreatedAt:     time.Now().UTC(),
-		SlackMessage: SlackRef{
+		SchemaVersion:   CurrentSchemaVersion,
+		MessagePostedAt: time.Now().UTC(),
+		MessageRef: SlackRef{
 			ChannelID: "C123456789",
 			MessageTS: "1729123456.123456",
 		},
-		PullRequests: []models.PullRequestRef{
+		TrackedPRs: []models.PullRequestRef{
 			{Repository: models.Repository{Owner: "owner1", Name: "repo1"}, Number: 1},
 		},
 	}
 }
 
-func createTestPR(number int, owner, repo string) prparser.PR {
-	return prparser.PR{
+func createTestPR(number int, owner, repo string) prview.PR {
+	return prview.PR{
 		PR: &githubclient.PR{
 			PullRequest: &githubclient.PullRequest{Number: number},
 			Repository:  models.Repository{Owner: owner, Name: repo},
@@ -72,13 +71,13 @@ func TestStateSaveAndLoadRoundTrip(t *testing.T) {
 	statePath := filepath.Join(tempDir, "state.json")
 
 	originalState := State{
-		SchemaVersion: CurrentSchemaVersion,
-		CreatedAt:     time.Now().UTC(),
-		SlackMessage: SlackRef{
+		SchemaVersion:   CurrentSchemaVersion,
+		MessagePostedAt: time.Now().UTC(),
+		MessageRef: SlackRef{
 			ChannelID: "C123456789",
 			MessageTS: "1729123456.123456",
 		},
-		PullRequests: []models.PullRequestRef{
+		TrackedPRs: []models.PullRequestRef{
 			{Repository: models.Repository{Owner: "owner1", Name: "repo1"}, Number: 1},
 			{Repository: models.Repository{Owner: "owner1", Name: "repo1"}, Number: 2},
 			{Repository: models.Repository{Owner: "owner2", Name: "repo2"}, Number: 5},
@@ -99,26 +98,26 @@ func TestStateSaveAndLoadRoundTrip(t *testing.T) {
 		t.Errorf("SchemaVersion mismatch: got %d, want %d", loadedState.SchemaVersion, originalState.SchemaVersion)
 	}
 
-	if !loadedState.CreatedAt.Equal(originalState.CreatedAt) {
-		t.Errorf("CreatedAt mismatch: got %v, want %v", loadedState.CreatedAt, originalState.CreatedAt)
+	if !loadedState.MessagePostedAt.Equal(originalState.MessagePostedAt) {
+		t.Errorf("MessagePostedAt mismatch: got %v, want %v", loadedState.MessagePostedAt, originalState.MessagePostedAt)
 	}
 
-	if loadedState.SlackMessage.ChannelID != originalState.SlackMessage.ChannelID {
-		t.Errorf("SlackMessage.ChannelID mismatch: got %s, want %s", loadedState.SlackMessage.ChannelID, originalState.SlackMessage.ChannelID)
+	if loadedState.MessageRef.ChannelID != originalState.MessageRef.ChannelID {
+		t.Errorf("MessageRef.ChannelID mismatch: got %s, want %s", loadedState.MessageRef.ChannelID, originalState.MessageRef.ChannelID)
 	}
 
-	if loadedState.SlackMessage.MessageTS != originalState.SlackMessage.MessageTS {
-		t.Errorf("SlackMessage.MessageTS mismatch: got %s, want %s", loadedState.SlackMessage.MessageTS, originalState.SlackMessage.MessageTS)
+	if loadedState.MessageRef.MessageTS != originalState.MessageRef.MessageTS {
+		t.Errorf("MessageRef.MessageTS mismatch: got %s, want %s", loadedState.MessageRef.MessageTS, originalState.MessageRef.MessageTS)
 	}
 
-	if len(loadedState.PullRequests) != len(originalState.PullRequests) {
-		t.Errorf("PullRequests length mismatch: got %d, want %d", len(loadedState.PullRequests), len(originalState.PullRequests))
+	if len(loadedState.TrackedPRs) != len(originalState.TrackedPRs) {
+		t.Errorf("TrackedPRs length mismatch: got %d, want %d", len(loadedState.TrackedPRs), len(originalState.TrackedPRs))
 	}
 
-	for i, pr := range loadedState.PullRequests {
-		original := originalState.PullRequests[i]
+	for i, pr := range loadedState.TrackedPRs {
+		original := originalState.TrackedPRs[i]
 		if pr.Repository.Owner != original.Repository.Owner || pr.Repository.Name != original.Repository.Name || pr.Number != original.Number {
-			t.Errorf("PullRequest[%d] mismatch: got %+v, want %+v", i, pr, original)
+			t.Errorf("TrackedPRs[%d] mismatch: got %+v, want %+v", i, pr, original)
 		}
 	}
 }
@@ -137,174 +136,118 @@ func TestLoadFileNotFound(t *testing.T) {
 }
 
 func TestLoadInvalidJSON(t *testing.T) {
-	tempDir := t.TempDir()
-	invalidJSONPath := filepath.Join(tempDir, "invalid.json")
-
-	err := os.WriteFile(invalidJSONPath, []byte("{ invalid json content"), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create invalid JSON file: %v", err)
+	var syntaxError *json.SyntaxError
+	var typeError *json.UnmarshalTypeError
+	tests := []struct {
+		name          string
+		content       string
+		expectedError any
+	}{
+		{name: "malformed JSON", content: "{ invalid json content", expectedError: &syntaxError},
+		{name: "field of the wrong type", content: `{"pullRequests": "not a list"}`, expectedError: &typeError},
 	}
 
-	_, err = LoadFromFile(invalidJSONPath)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			invalidJSONPath := filepath.Join(t.TempDir(), "invalid.json")
+			if err := os.WriteFile(invalidJSONPath, []byte(tt.content), 0644); err != nil {
+				t.Fatalf("Failed to create invalid JSON file: %v", err)
+			}
+
+			_, err := LoadFromFile(invalidJSONPath)
+			if !errors.As(err, tt.expectedError) {
+				t.Errorf("Expected error of type %T, got: %v", tt.expectedError, err)
+			}
+		})
+	}
+}
+
+// Empty blocks mean the info did not come from a send. An empty record would hide that.
+func TestSaveSentSlackBlocksToFileRejectsEmptyBlocks(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "empty-blocks.json")
+
+	err := SaveSentSlackBlocksToFile(filePath, nil)
 	if err == nil {
-		t.Fatal("Expected error when loading invalid JSON, got nil")
+		t.Fatal("Expected error when saving empty blocks, got nil")
 	}
-
-	var jsonErr *json.SyntaxError
-	if !errors.As(err, &jsonErr) {
-		t.Errorf("Expected JSON syntax error, got: %v", err)
+	if !strings.Contains(err.Error(), "failed to indent sent blocks") {
+		t.Errorf("Expected JSON indent error, got: %v", err)
 	}
-}
-
-func TestSaveSentSlackBlocksToFileProperJSON(t *testing.T) {
-	tempDir := t.TempDir()
-	filePath := filepath.Join(tempDir, "sent-blocks.json")
-
-	slackBlocksJSON := []string{
-		`{"type":"rich_text","block_id":"pr_list_heading","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"There are 2 open PRs 🚀","style":{"bold":true}}]}]}`,
-		`{"type":"rich_text","block_id":"open_prs","elements":[{"type":"rich_text_list","elements":[{"type":"rich_text_section","elements":[{"type":"link","url":"https://github.com/owner/repo/pull/1","text":"Test PR","style":{"bold":true}}]}],"style":"bullet"}]}`,
-	}
-
-	err := SaveSentSlackBlocksToFile(filePath, slackBlocksJSON)
-	if err != nil {
-		t.Fatalf("SaveSentSlackBlocksToFile failed: %v", err)
-	}
-
-	fileContent, err := os.ReadFile(filePath)
-	if err != nil {
-		t.Fatalf("Failed to read saved file: %v", err)
-	}
-
-	var savedBlocks []map[string]interface{}
-	err = json.Unmarshal(fileContent, &savedBlocks)
-	if err != nil {
-		t.Fatalf("Saved file contains invalid JSON: %v", err)
-	}
-
-	if len(savedBlocks) != 2 {
-		t.Errorf("Expected 2 blocks, got %d", len(savedBlocks))
-	}
-
-	// Verify the content doesn't contain escaped quotes (common sign of double-encoding)
-	contentStr := string(fileContent)
-	if strings.Contains(contentStr, `\"type\"`) {
-		t.Error("Saved JSON contains escaped quotes, indicating double-encoding")
-	}
-
-	if len(savedBlocks) > 0 {
-		if savedBlocks[0]["type"] != "rich_text" {
-			t.Errorf("Expected first block type to be 'rich_text', got %v", savedBlocks[0]["type"])
-		}
-		if savedBlocks[0]["block_id"] != "pr_list_heading" {
-			t.Errorf("Expected first block_id to be 'pr_list_heading', got %v", savedBlocks[0]["block_id"])
-		}
-	}
-}
-
-func TestSaveSentSlackBlocksToFileEmptySlice(t *testing.T) {
-	tempDir := t.TempDir()
-	filePath := filepath.Join(tempDir, "empty-blocks.json")
-
-	err := SaveSentSlackBlocksToFile(filePath, []string{})
-	if err != nil {
-		t.Fatalf("SaveSentSlackBlocksToFile failed with empty slice: %v", err)
-	}
-
-	fileContent, err := os.ReadFile(filePath)
-	if err != nil {
-		t.Fatalf("Failed to read saved file: %v", err)
-	}
-
-	var savedBlocks []map[string]interface{}
-	err = json.Unmarshal(fileContent, &savedBlocks)
-	if err != nil {
-		t.Fatalf("Saved file contains invalid JSON: %v", err)
-	}
-
-	if len(savedBlocks) != 0 {
-		t.Errorf("Expected empty array, got %d items", len(savedBlocks))
+	if _, statErr := os.Stat(filePath); !os.IsNotExist(statErr) {
+		t.Errorf("Expected no file written, stat returned: %v", statErr)
 	}
 }
 
 func TestSaveSentSlackBlocksToFileInvalidJSON(t *testing.T) {
-	tempDir := t.TempDir()
-	filePath := filepath.Join(tempDir, "invalid-blocks.json")
+	filePath := filepath.Join(t.TempDir(), "invalid-blocks.json")
 
-	invalidJSON := []string{
-		`{"type":"rich_text",`, // Incomplete JSON
-	}
-
-	err := SaveSentSlackBlocksToFile(filePath, invalidJSON)
+	err := SaveSentSlackBlocksToFile(filePath, json.RawMessage(`[{"type":"rich_text",`))
 	if err == nil {
 		t.Fatal("Expected error when saving invalid JSON, got nil")
 	}
 
-	if !strings.Contains(err.Error(), "failed to parse block") {
-		t.Errorf("Expected JSON parse error, got: %v", err)
+	if !strings.Contains(err.Error(), "failed to indent sent blocks") {
+		t.Errorf("Expected JSON indent error, got: %v", err)
 	}
 }
 
-func TestSaveDirectoryCreationFailure(t *testing.T) {
-	readOnlyDir := setupReadOnlyDir(t)
-	statePath := filepath.Join(readOnlyDir, "nested", "state.json")
-	state := createTestState()
+func TestSaveFailures(t *testing.T) {
+	slackBlocksJSON := json.RawMessage(`[{"type":"rich_text","block_id":"test"}]`)
+	saveState := func(filePath string) error { return Save(filePath, createTestState()) }
+	saveSentBlocks := func(filePath string) error { return SaveSentSlackBlocksToFile(filePath, slackBlocksJSON) }
 
-	err := Save(statePath, state)
-	if err == nil {
-		t.Fatal("Expected error when creating directory in read-only parent, got nil")
+	tests := []struct {
+		name          string
+		save          func(filePath string) error
+		filePath      func(t *testing.T) string
+		expectedError string
+	}{
+		{
+			name:          "state directory cannot be created",
+			save:          saveState,
+			filePath:      pathBelowARegularFile,
+			expectedError: "failed to create directory",
+		},
+		{
+			name:          "sent blocks directory cannot be created",
+			save:          saveSentBlocks,
+			filePath:      pathBelowARegularFile,
+			expectedError: "failed to create directory",
+		},
+		{
+			name: "state with malformed sent blocks",
+			save: func(filePath string) error {
+				stateWithMalformedBlocks := createTestState()
+				stateWithMalformedBlocks.LastWrittenMessage.Blocks = json.RawMessage(`[{"type":`)
+				return Save(filePath, stateWithMalformedBlocks)
+			},
+			filePath:      func(t *testing.T) string { return filepath.Join(t.TempDir(), "state.json") },
+			expectedError: "failed to marshal state",
+		},
+		{
+			name:          "state file path is a directory",
+			save:          saveState,
+			filePath:      func(t *testing.T) string { return t.TempDir() },
+			expectedError: "failed to write state file",
+		},
+		{
+			name:          "sent blocks file path is a directory",
+			save:          saveSentBlocks,
+			filePath:      func(t *testing.T) string { return t.TempDir() },
+			expectedError: "failed to write sent blocks file",
+		},
 	}
 
-	if !strings.Contains(err.Error(), "failed to create directory") {
-		t.Errorf("Expected directory creation error, got: %v", err)
-	}
-}
-
-func TestSaveSentSlackBlocksToFileDirectoryCreationFailure(t *testing.T) {
-	readOnlyDir := setupReadOnlyDir(t)
-	filePath := filepath.Join(readOnlyDir, "nested", "blocks.json")
-	slackBlocksJSON := []string{
-		`{"type":"rich_text","block_id":"test"}`,
-	}
-
-	err := SaveSentSlackBlocksToFile(filePath, slackBlocksJSON)
-	if err == nil {
-		t.Fatal("Expected error when creating directory in read-only parent, got nil")
-	}
-
-	if !strings.Contains(err.Error(), "failed to create directory") {
-		t.Errorf("Expected directory creation error, got: %v", err)
-	}
-}
-
-func TestSaveFileWriteFailure(t *testing.T) {
-	readOnlyDir := setupReadOnlyDir(t)
-	statePath := filepath.Join(readOnlyDir, "state.json")
-	state := createTestState()
-
-	err := Save(statePath, state)
-	if err == nil {
-		t.Fatal("Expected error when writing to read-only directory, got nil")
-	}
-
-	if !strings.Contains(err.Error(), "failed to write state file") {
-		t.Errorf("Expected file write error, got: %v", err)
-	}
-}
-
-func TestSaveSentSlackBlocksToFileFileWriteFailure(t *testing.T) {
-	readOnlyDir := setupReadOnlyDir(t)
-	filePath := filepath.Join(readOnlyDir, "blocks.json")
-	slackBlocksJSON := []string{
-		`{"type":"rich_text","block_id":"test"}`,
-	}
-
-	err := SaveSentSlackBlocksToFile(filePath, slackBlocksJSON)
-	if err == nil {
-		t.Fatal("Expected error when writing to read-only directory, got nil")
-	}
-
-	if !strings.Contains(err.Error(), "failed to write sent blocks file") {
-		t.Errorf("Expected file write error, got: %v", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.save(tt.filePath(t))
+			if err == nil {
+				t.Fatal("Expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), tt.expectedError) {
+				t.Errorf("Expected error containing %q, got: %v", tt.expectedError, err)
+			}
+		})
 	}
 }
 
@@ -332,13 +275,13 @@ func (m *mockStateArtifactFetcher) FetchLatestArtifactByName(
 
 func TestLoadSuccessful(t *testing.T) {
 	expectedState := &State{
-		SchemaVersion: CurrentSchemaVersion,
-		CreatedAt:     time.Now().UTC(),
-		SlackMessage: SlackRef{
+		SchemaVersion:   CurrentSchemaVersion,
+		MessagePostedAt: time.Now().UTC(),
+		MessageRef: SlackRef{
 			ChannelID: "C123456789",
 			MessageTS: "1729123456.123456",
 		},
-		PullRequests: []models.PullRequestRef{
+		TrackedPRs: []models.PullRequestRef{
 			{Repository: models.Repository{Owner: "owner1", Name: "repo1"}, Number: 1},
 			{Repository: models.Repository{Owner: "owner2", Name: "repo2"}, Number: 42},
 		},
@@ -356,12 +299,12 @@ func TestLoadSuccessful(t *testing.T) {
 		t.Errorf("SchemaVersion mismatch: got %d, want %d", loadedState.SchemaVersion, expectedState.SchemaVersion)
 	}
 
-	if loadedState.SlackMessage.ChannelID != expectedState.SlackMessage.ChannelID {
-		t.Errorf("ChannelID mismatch: got %s, want %s", loadedState.SlackMessage.ChannelID, expectedState.SlackMessage.ChannelID)
+	if loadedState.MessageRef.ChannelID != expectedState.MessageRef.ChannelID {
+		t.Errorf("ChannelID mismatch: got %s, want %s", loadedState.MessageRef.ChannelID, expectedState.MessageRef.ChannelID)
 	}
 
-	if len(loadedState.PullRequests) != len(expectedState.PullRequests) {
-		t.Errorf("PullRequests length mismatch: got %d, want %d", len(loadedState.PullRequests), len(expectedState.PullRequests))
+	if len(loadedState.TrackedPRs) != len(expectedState.TrackedPRs) {
+		t.Errorf("TrackedPRs length mismatch: got %d, want %d", len(loadedState.TrackedPRs), len(expectedState.TrackedPRs))
 	}
 }
 
@@ -380,81 +323,6 @@ func TestLoadFetchError(t *testing.T) {
 	}
 }
 
-func TestSavePostStateSuccessful(t *testing.T) {
-	tempDir := t.TempDir()
-	statePath := filepath.Join(tempDir, "post-state.json")
-
-	parsedPRs := []prparser.PR{
-		createTestPR(1, "owner1", "repo1"),
-		createTestPR(42, "owner2", "repo2"),
-	}
-
-	messageInfo := slackclient.SentMessageInfo{
-		ChannelID: "C123456789",
-		Timestamp: "1729123456.123456",
-	}
-
-	err := SavePostState(statePath, parsedPRs, messageInfo)
-	if err != nil {
-		t.Fatalf("SavePostState failed: %v", err)
-	}
-
-	loadedState, err := LoadFromFile(statePath)
-	if err != nil {
-		t.Fatalf("Failed to load saved state: %v", err)
-	}
-
-	if loadedState.SchemaVersion != CurrentSchemaVersion {
-		t.Errorf("SchemaVersion mismatch: got %d, want %d", loadedState.SchemaVersion, CurrentSchemaVersion)
-	}
-
-	if loadedState.SlackMessage.ChannelID != messageInfo.ChannelID {
-		t.Errorf("ChannelID mismatch: got %s, want %s", loadedState.SlackMessage.ChannelID, messageInfo.ChannelID)
-	}
-
-	if loadedState.SlackMessage.MessageTS != messageInfo.Timestamp {
-		t.Errorf("MessageTS mismatch: got %s, want %s", loadedState.SlackMessage.MessageTS, messageInfo.Timestamp)
-	}
-
-	if len(loadedState.PullRequests) != 2 {
-		t.Errorf("Expected 2 PRs, got %d", len(loadedState.PullRequests))
-	}
-
-	if len(loadedState.PullRequests) >= 1 {
-		pr := loadedState.PullRequests[0]
-		if pr.Number != 1 || pr.Repository.Owner != "owner1" || pr.Repository.Name != "repo1" {
-			t.Errorf("PR 0 mismatch: got %+v", pr)
-		}
-	}
-
-	if len(loadedState.PullRequests) >= 2 {
-		pr := loadedState.PullRequests[1]
-		if pr.Number != 42 || pr.Repository.Owner != "owner2" || pr.Repository.Name != "repo2" {
-			t.Errorf("PR 1 mismatch: got %+v", pr)
-		}
-	}
-}
-
-func TestSavePostStateWriteFailure(t *testing.T) {
-	readOnlyDir := setupReadOnlyDir(t)
-	statePath := filepath.Join(readOnlyDir, "post-state.json")
-	parsedPRs := []prparser.PR{createTestPR(1, "owner1", "repo1")}
-
-	messageInfo := slackclient.SentMessageInfo{
-		ChannelID: "C123456789",
-		Timestamp: "1729123456.123456",
-	}
-
-	err := SavePostState(statePath, parsedPRs, messageInfo)
-	if err == nil {
-		t.Fatal("Expected error when writing to read-only directory, got nil")
-	}
-
-	if !strings.Contains(err.Error(), "failed to save state") {
-		t.Errorf("Expected save state error, got: %v", err)
-	}
-}
-
 func TestPRToPullRequestRef(t *testing.T) {
 	pr := createTestPR(123, "test-owner", "test-repo")
 
@@ -470,5 +338,294 @@ func TestPRToPullRequestRef(t *testing.T) {
 
 	if ref.Repository.Name != "test-repo" {
 		t.Errorf("Expected Name to be 'test-repo', got %s", ref.Repository.Name)
+	}
+}
+
+func TestStateDecodesTheLegacyKeysWhenTheNewOnesAreAbsentOrEmpty(t *testing.T) {
+	legacyPR := models.PullRequestRef{Repository: models.Repository{Owner: "o", Name: "legacy"}, Number: 7}
+	trackedPR := models.PullRequestRef{Repository: models.Repository{Owner: "o", Name: "tracked"}, Number: 8}
+	tests := []struct {
+		name                    string
+		stateJSON               string
+		expectedMessagePostedAt time.Time
+		expectedMessageRef      SlackRef
+		expectedTrackedPRs      []models.PullRequestRef
+	}{
+		{
+			name: "legacy keys only",
+			stateJSON: `{"schemaVersion":1,"createdAt":"2026-09-01T09:00:00Z",` +
+				`"slackMessage":{"channelId":"C-LEGACY","messageTs":"1788253200.000100"},` +
+				`"pullRequests":[{"Repository":{"Owner":"o","Name":"legacy"},"Number":7}]}`,
+			expectedMessagePostedAt: time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC),
+			expectedMessageRef:      SlackRef{ChannelID: "C-LEGACY", MessageTS: "1788253200.000100"},
+			expectedTrackedPRs:      []models.PullRequestRef{legacyPR},
+		},
+		{
+			name: "new keys win over legacy ones",
+			stateJSON: `{"schemaVersion":1,"createdAt":"2026-09-01T09:00:00Z",` +
+				`"slackMessage":{"channelId":"C-LEGACY","messageTs":"1788253200.000100"},` +
+				`"pullRequests":[{"Repository":{"Owner":"o","Name":"legacy"},"Number":7}],` +
+				`"messagePostedAt":"2026-09-02T09:00:00Z",` +
+				`"messageRef":{"channelId":"C-NEW","messageTs":"1788339600.000200"},` +
+				`"trackedPRs":[{"Repository":{"Owner":"o","Name":"tracked"},"Number":8}]}`,
+			expectedMessagePostedAt: time.Date(2026, 9, 2, 9, 0, 0, 0, time.UTC),
+			expectedMessageRef:      SlackRef{ChannelID: "C-NEW", MessageTS: "1788339600.000200"},
+			expectedTrackedPRs:      []models.PullRequestRef{trackedPR},
+		},
+		{
+			name: "empty new keys fall back to legacy ones",
+			stateJSON: `{"schemaVersion":1,"createdAt":"2026-09-01T09:00:00Z",` +
+				`"slackMessage":{"channelId":"C-LEGACY","messageTs":"1788253200.000100"},` +
+				`"pullRequests":[{"Repository":{"Owner":"o","Name":"legacy"},"Number":7}],` +
+				`"messagePostedAt":"0001-01-01T00:00:00Z",` +
+				`"messageRef":{"channelId":"","messageTs":""},` +
+				`"trackedPRs":[]}`,
+			expectedMessagePostedAt: time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC),
+			expectedMessageRef:      SlackRef{ChannelID: "C-LEGACY", MessageTS: "1788253200.000100"},
+			expectedTrackedPRs:      []models.PullRequestRef{legacyPR},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var decoded State
+			if err := json.Unmarshal([]byte(tt.stateJSON), &decoded); err != nil {
+				t.Fatalf("Unmarshal failed: %v", err)
+			}
+			if !decoded.MessagePostedAt.Equal(tt.expectedMessagePostedAt) {
+				t.Errorf("MessagePostedAt: got %v, want %v", decoded.MessagePostedAt, tt.expectedMessagePostedAt)
+			}
+			if decoded.MessageRef != tt.expectedMessageRef {
+				t.Errorf("MessageRef: got %+v, want %+v", decoded.MessageRef, tt.expectedMessageRef)
+			}
+			if !slices.Equal(decoded.TrackedPRs, tt.expectedTrackedPRs) {
+				t.Errorf("TrackedPRs: got %+v, want %+v", decoded.TrackedPRs, tt.expectedTrackedPRs)
+			}
+			if decoded.SchemaVersion != 1 {
+				t.Errorf("SchemaVersion: got %d, want 1", decoded.SchemaVersion)
+			}
+		})
+	}
+}
+
+func TestWithTrackedPRsAddedAppendsNewlyListedRefsAfterTheLoadedOnes(t *testing.T) {
+	repoA := models.Repository{Owner: "o", Name: "repo-a"}
+	repoB := models.Repository{Owner: "o", Name: "repo-b"}
+	loadedRefsWithSpareCapacity := make([]models.PullRequestRef, 3, 10)
+	copy(loadedRefsWithSpareCapacity, []models.PullRequestRef{
+		{Repository: repoA, Number: 5},
+		{Repository: repoA, Number: 2},
+		{Repository: repoB, Number: 3},
+	})
+	loadedState := createTestState()
+	loadedState.TrackedPRs = loadedRefsWithSpareCapacity
+	listedPRViews := []prview.PR{
+		createTestPR(9, "o", "repo-a"),
+		createTestPR(2, "o", "repo-a"),
+		createTestPR(2, "o", "repo-b"),
+		createTestPR(1, "o", "repo-a"),
+	}
+
+	result := WithTrackedPRsAdded(loadedState, listedPRViews)
+
+	expectedTrackedPRs := []models.PullRequestRef{
+		{Repository: repoA, Number: 5},
+		{Repository: repoA, Number: 2},
+		{Repository: repoB, Number: 3},
+		{Repository: repoA, Number: 9},
+		{Repository: repoB, Number: 2},
+		{Repository: repoA, Number: 1},
+	}
+	if !slices.Equal(result.TrackedPRs, expectedTrackedPRs) {
+		t.Errorf("TrackedPRs: got %+v, want %+v", result.TrackedPRs, expectedTrackedPRs)
+	}
+	if result.MessageRef != loadedState.MessageRef {
+		t.Errorf("MessageRef: got %+v, want the loaded %+v", result.MessageRef, loadedState.MessageRef)
+	}
+	if loadedState.TrackedPRs[:cap(loadedState.TrackedPRs)][3] != (models.PullRequestRef{}) {
+		t.Errorf("Wrote into the loaded state's spare capacity: %+v", loadedState.TrackedPRs[:cap(loadedState.TrackedPRs)])
+	}
+}
+
+func TestRecentMergeStatsWithAdded(t *testing.T) {
+	utcPlus3 := time.FixedZone("UTC+3", 3*60*60)
+	mergeStatsComputedAt := func(computedAt time.Time) mergestats.MergeStats {
+		return mergestats.MergeStats{MergedCount: computedAt.Day(), ComputedAt: computedAt}
+	}
+	statsOf12th := mergeStatsComputedAt(time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC))
+	statsOf11th := mergeStatsComputedAt(time.Date(2026, 10, 11, 9, 0, 0, 0, time.UTC))
+	statsOf10th := mergeStatsComputedAt(time.Date(2026, 10, 10, 9, 0, 0, 0, time.UTC))
+
+	tests := []struct {
+		name          string
+		loaded        RecentMergeStats
+		newMergeStats *mergestats.MergeStats
+		asOf          time.Time
+		expected      RecentMergeStats
+	}{
+		{
+			name:          "keeps an entry 7 days old, drops one 8 days old, adds the new one last",
+			loaded:        RecentMergeStats{statsOf11th, statsOf12th},
+			newMergeStats: new(mergeStatsComputedAt(time.Date(2026, 10, 19, 9, 0, 0, 0, time.UTC))),
+			asOf:          time.Date(2026, 10, 19, 9, 0, 0, 0, time.UTC),
+			expected: RecentMergeStats{
+				statsOf12th,
+				mergeStatsComputedAt(time.Date(2026, 10, 19, 9, 0, 0, 0, time.UTC)),
+			},
+		},
+		{
+			name:     "without new stats, only prunes",
+			loaded:   RecentMergeStats{statsOf11th, statsOf12th},
+			asOf:     time.Date(2026, 10, 19, 23, 59, 0, 0, time.UTC),
+			expected: RecentMergeStats{statsOf12th},
+		},
+		{
+			name:     "dates an asOf outside UTC by its UTC date",
+			loaded:   RecentMergeStats{statsOf10th, statsOf11th},
+			asOf:     time.Date(2026, 10, 19, 1, 0, 0, 0, utcPlus3),
+			expected: RecentMergeStats{statsOf11th},
+		},
+		{
+			name:          "adds new stats after a loaded entry of the same date",
+			loaded:        RecentMergeStats{statsOf12th},
+			newMergeStats: new(mergeStatsComputedAt(time.Date(2026, 10, 12, 15, 0, 0, 0, time.UTC))),
+			asOf:          time.Date(2026, 10, 12, 15, 0, 0, 0, time.UTC),
+			expected: RecentMergeStats{
+				statsOf12th,
+				mergeStatsComputedAt(time.Date(2026, 10, 12, 15, 0, 0, 0, time.UTC)),
+			},
+		},
+		{
+			name:     "every entry pruned leaves none",
+			loaded:   RecentMergeStats{statsOf11th},
+			asOf:     time.Date(2026, 10, 19, 9, 0, 0, 0, time.UTC),
+			expected: RecentMergeStats{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			loadedWithSpareCapacity := make(RecentMergeStats, len(tt.loaded), len(tt.loaded)+5)
+			copy(loadedWithSpareCapacity, tt.loaded)
+			loadedBefore := slices.Clone(loadedWithSpareCapacity[:cap(loadedWithSpareCapacity)])
+
+			result := loadedWithSpareCapacity.WithAdded(tt.newMergeStats, tt.asOf)
+
+			if !slices.Equal(result, tt.expected) {
+				t.Errorf("got %+v, want %+v", result, tt.expected)
+			}
+			if !slices.Equal(loadedWithSpareCapacity[:cap(loadedWithSpareCapacity)], loadedBefore) {
+				t.Errorf("Changed the loaded entries or wrote into their spare capacity: %+v", loadedWithSpareCapacity[:cap(loadedWithSpareCapacity)])
+			}
+		})
+	}
+}
+
+func TestRecentMergeStatsWeekBefore(t *testing.T) {
+	utcPlus3 := time.FixedZone("UTC+3", 3*60*60)
+	firstOf12th := mergestats.MergeStats{MergedCount: 1, ComputedAt: time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC)}
+	secondOf12th := mergestats.MergeStats{MergedCount: 2, ComputedAt: time.Date(2026, 10, 12, 15, 0, 0, 0, time.UTC)}
+	lastOf11th := mergestats.MergeStats{MergedCount: 3, ComputedAt: time.Date(2026, 10, 11, 23, 0, 0, 0, time.UTC)}
+	recentMergeStats := RecentMergeStats{lastOf11th, firstOf12th, secondOf12th}
+
+	tests := []struct {
+		name     string
+		shown    *mergestats.MergeStats
+		expected *mergestats.MergeStats
+	}{
+		{
+			name:     "the first of several entries dated 7 days before",
+			shown:    &mergestats.MergeStats{ComputedAt: time.Date(2026, 10, 19, 9, 0, 0, 0, time.UTC)},
+			expected: &firstOf12th,
+		},
+		{
+			name:     "dates shown stats computed outside UTC by their UTC date",
+			shown:    &mergestats.MergeStats{ComputedAt: time.Date(2026, 10, 19, 1, 0, 0, 0, utcPlus3)},
+			expected: &lastOf11th,
+		},
+		{
+			name:  "no entry dated 7 days before",
+			shown: &mergestats.MergeStats{ComputedAt: time.Date(2026, 10, 20, 9, 0, 0, 0, time.UTC)},
+		},
+		{name: "no shown stats"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			weekBefore := recentMergeStats.WeekBefore(tt.shown)
+
+			if !reflect.DeepEqual(weekBefore, tt.expected) {
+				t.Errorf("got %+v, want %+v", weekBefore, tt.expected)
+			}
+		})
+	}
+}
+
+func TestRecentMergeStatsLastComputedAt(t *testing.T) {
+	earlier := mergestats.MergeStats{ComputedAt: time.Date(2026, 10, 11, 9, 0, 0, 0, time.UTC)}
+	later := mergestats.MergeStats{ComputedAt: time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC)}
+
+	tests := []struct {
+		name             string
+		recentMergeStats RecentMergeStats
+		expected         *time.Time
+	}{
+		{name: "the last entry's", recentMergeStats: RecentMergeStats{earlier, later}, expected: &later.ComputedAt},
+		{name: "none without entries", recentMergeStats: RecentMergeStats{}},
+		{name: "none for a nil slice"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lastComputedAt := tt.recentMergeStats.LastComputedAt()
+
+			if !reflect.DeepEqual(lastComputedAt, tt.expected) {
+				t.Errorf("got %v, want %v", lastComputedAt, tt.expected)
+			}
+		})
+	}
+}
+
+func prWithRequiredChecks(number int, status githubclient.RequiredChecksStatus) githubclient.PR {
+	return githubclient.PR{
+		PullRequest:          &githubclient.PullRequest{Number: number},
+		Repository:           models.Repository{Owner: "owner", Name: "repo"},
+		RequiredChecksStatus: status,
+	}
+}
+
+// Only an unknown PR the state lists turns failing, in a copy. requiredchecks_test.go covers the
+// rest through Run, which cannot see whether the given PRs changed.
+func TestPRsWithRememberedFailingChecks(t *testing.T) {
+	prs := []githubclient.PR{
+		prWithRequiredChecks(1, githubclient.RequiredChecksUnknown),
+		prWithRequiredChecks(2, githubclient.RequiredChecksUnknown),
+	}
+	listingOne := &State{PRsWithFailingRequiredChecks: []models.PullRequestRef{prs[0].GetPullRequestRef()}}
+
+	result := PRsWithRememberedFailingChecks(prs, listingOne)
+
+	statuses := utilities.Map(result, func(pr githubclient.PR) githubclient.RequiredChecksStatus { return pr.RequiredChecksStatus })
+	expected := []githubclient.RequiredChecksStatus{githubclient.RequiredChecksFailing, githubclient.RequiredChecksUnknown}
+	if !slices.Equal(statuses, expected) {
+		t.Errorf("RequiredChecksStatus = %q, expected %q", statuses, expected)
+	}
+	if prs[0].RequiredChecksStatus != githubclient.RequiredChecksUnknown {
+		t.Error("the given PRs were changed, expected copies")
+	}
+}
+
+func TestRefsOfPRsWithFailingRequiredChecksKeepsThePRsOrder(t *testing.T) {
+	prs := []githubclient.PR{
+		prWithRequiredChecks(3, githubclient.RequiredChecksFailing),
+		prWithRequiredChecks(1, githubclient.RequiredChecksPassing),
+		prWithRequiredChecks(2, githubclient.RequiredChecksFailing),
+		prWithRequiredChecks(4, githubclient.RequiredChecksUnknown),
+	}
+
+	refs := RefsOfPRsWithFailingRequiredChecks(prs)
+
+	expected := []models.PullRequestRef{prs[0].GetPullRequestRef(), prs[2].GetPullRequestRef()}
+	if !slices.Equal(refs, expected) {
+		t.Errorf("RefsOfPRsWithFailingRequiredChecks() = %v, expected %v", refs, expected)
 	}
 }

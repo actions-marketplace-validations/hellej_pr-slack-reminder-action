@@ -1,7 +1,7 @@
 # Recently merged canvas section
 
-date: 2026-08-22
-status: draft
+date: 2026-09-27
+status: implemented
 
 Extends the PR tracker canvas from [002](002_PR-tracker-canvas.md) with a third section listing recently merged PRs. 002's "Room for a recently-closed section" is the starting point; this plan replaces it, including its `pullRequests(states: [CLOSED, MERGED])` sketch, which live checks showed does not work (see Step 1).
 
@@ -209,6 +209,9 @@ Files: the four package specs, `README.md`, `action.yml`, package doc comments.
 ### Negative
 
 - A new query kind in `githubclient`: `search` is the only path that is not `repository(...)`-aliased, so its result decoding and the `... on PullRequest` inline fragment are one-off shapes.
+
+### Caveats
+
 - A repository merging more than 100 PRs a week gets a truncated list, visible only in the log.
 - Every canvas golden file changes, so the diff of this change is wide but shallow.
 

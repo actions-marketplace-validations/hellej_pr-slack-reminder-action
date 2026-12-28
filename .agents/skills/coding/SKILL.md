@@ -6,26 +6,29 @@ argument-hint: "Optional: what you're about to implement, change or fix"
 
 # Mandatory Pre-Coding Read Sequence
 
-Before writing or editing any `.go` file, re-read these [AGENTS.md](../../../AGENTS.md) sections in full:
+Before writing or editing any `.go` file, re-read these sections in full. Each read is mandatory, and their rules are too:
 
-- **Package Specs** — the touched package's `<package>.spec.md`, plus any related package's spec needed to understand how the change fits
-- **Git**: branching, staging, and what never to do
-- **Code Style**
-- **Testing** — TDD is mandatory, no exceptions for small changes
+- [AGENTS.md § Package Specs](../../../AGENTS.md#package-specs), then the touched package's `<package>.spec.md`
+- [AGENTS.md § Git](../../../AGENTS.md#git)
+- [AGENTS.md § Code Style](../../../AGENTS.md#code-style)
+- [AGENTS.md § Testing](../../../AGENTS.md#testing)
+- When the change touches a GitHub query, a retry or a workflow trigger: [AGENTS.md § GitHub API Budget](../../../AGENTS.md#github-api-budget)
 
 ## Mandatory Implementation Steps
 
-1. Write a failing test for the change; run it and confirm it fails for the expected reason
-   - Exception: when a snapshot or golden file already covers the change's visible effect, that
-     file is the test. Change the code, read the failing diff to confirm it is what you meant,
-     then re-record. Add a separate assertion only for a mutant that fails it but passes the
-     goldens
-2. Implement the minimal code to make it pass
-3. Run `make test`; refactor if needed
-4. Update the package's `.spec.md` in the same change if behaviour changed (use [spec-writer skill](../spec-writer/SKILL.md))
-5. If you knowingly leave a rough edge, because the fix would need significant complexity for a rare case, add it to that spec's **Oddities** section instead of leaving it undocumented
-6. Last, re-read the prose you wrote: `git diff -- '*.md'` and the changed comments. Apply AGENTS.md § Output Style and see if anything can be clearer or cut
+Implement only what was asked, plus the small refactors in scope under [AGENTS.md § Code Style](../../../AGENTS.md#code-style).
+
+1. Bring the branch up to date with `origin/main`, per [AGENTS.md § Git](../../../AGENTS.md#git)
+2. Write a failing test for the change, per [AGENTS.md § Testing](../../../AGENTS.md#testing) (TDD, and the snapshot exception)
+3. Implement the minimal code to make it pass
+4. Run `make test`, then refactor: re-read each function you added or grew against [AGENTS.md § Code Style](../../../AGENTS.md#code-style), refactor any that takes decoding to follow, and run `make test` again
+5. Update the package's `.spec.md` in the same change if behaviour changed, Oddities included, per [AGENTS.md § Package Specs](../../../AGENTS.md#package-specs) (use [spec-writer skill](../spec-writer/SKILL.md))
+6. For each comment you added, name the fact it states, per the comment rule in [AGENTS.md § Code Style](../../../AGENTS.md#code-style). If there is none, rename or refactor the code and delete the comment
+7. Last, re-read the prose you wrote: `git diff -- '*.md'` and the remaining comments. Apply [AGENTS.md § Output Style](../../../AGENTS.md#output-style), then see if anything can be clearer or cut
 
 ## Implementing a Plan
 
-You are allowed to make small adjustments to the plan if you find a better way to implement it (also update the plan file), but do not change the plan's intent or scope without explicit approval.
+- Small adjustments to the plan are fine if you find a better way, but do not change its intent or scope without explicit approval
+- When the code deviates from a plan step, update that step's own text in the plan file, not only your report. A stale file list, call-site count or line number counts
+  - Rewrite the step to describe what you built, keeping the reasoning: a plan reads as one piece written at once, never as text plus a note contradicting it
+  - Keep each edit inside the step it describes

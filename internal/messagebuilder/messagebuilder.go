@@ -4,163 +4,321 @@
 package messagebuilder
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
+	"slices"
+	"time"
 
 	"github.com/hellej/pr-slack-reminder-action/internal/messagecontent"
-	"github.com/hellej/pr-slack-reminder-action/internal/prparser"
+	"github.com/hellej/pr-slack-reminder-action/internal/models"
+	"github.com/hellej/pr-slack-reminder-action/internal/prview"
 	"github.com/hellej/pr-slack-reminder-action/internal/utilities"
 	"github.com/slack-go/slack"
 )
 
-// Slack API has limit of 50 blocks for PostMessage
-// If the content is grouped by repository, each repository section uses 3 blocks (heading,
-// PR list, spacing). To ensure that the last PR list is not cut off to only title, we set
-// the limit to 50 blocks (16 repositories * 3 blocks each + 2 blocks for the last PR list
-// which doesn't need spacing block after it).
+// The section headings are this package's display text, not prview.PRNextAction values: those
+// are identifiers. The merged heading says "recently" because the section shows the newest
+// untracked merges only.
+const (
+	readyToMergeHeading     = "✅ Ready to merge"
+	inMergeQueueHeading     = "🚛 In merge queue"
+	waitingForAuthorHeading = "💬 Waiting for author"
+	waitingForReviewHeading = "👀 Waiting for review"
+	mergedPRsHeading        = "🚀 Recently merged"
+)
+
+// Slack rejects a message of more than 50 blocks. For when grouping by
+// repository reaches it, see [messagebuilder.spec.md § Oddities](messagebuilder.spec.md#oddities).
 const maximumBlocksInSlackMessage = 50
 
-func BuildMessage(content messagecontent.Content) (slack.Message, string) {
-	var blocks []slack.Block
+const (
+	slotsForMergeStatsLine           = 1
+	slotsForFooterOrStalenessWarning = 1
+)
 
-	if !content.HasPRs() {
-		blocks = addNoPRsBlock(blocks, content.SummaryText)
-		return slack.NewBlockMessage(blocks...), content.SummaryText
-	}
+const updateTimeFooterBlockID = "update_time_footer"
 
-	if !content.GroupedByRepository {
-		blocks = addPRListBLock(blocks, content.PRListHeading, content.PRs)
-	} else {
-		blocks = addRepositoryPRListBlocks(blocks, content.PRsGroupedByRepository)
-	}
+const mergeStatsLineBlockID = "merge_stats_line"
 
-	blocks = limitMaximumMessageSize(blocks)
+func BuildMessageToPost(content messagecontent.Content) (slack.Message, string) {
+	return slack.NewBlockMessage(buildMessageBodyBlocks(content)...), content.SummaryText
+}
+
+func BuildMessageWithUpdateTimeFooter(content messagecontent.Content) (slack.Message, string) {
+	blocks := append(buildMessageBodyBlocks(content), buildUpdateTimeFooterBlock(content.GeneratedAt))
 	return slack.NewBlockMessage(blocks...), content.SummaryText
 }
 
-func limitMaximumMessageSize(blocks []slack.Block) []slack.Block {
-	if len(blocks) > maximumBlocksInSlackMessage {
-		log.Printf(
-			"Message content is too large (too many blocks: %v, dropping: %v)",
-			len(blocks), len(blocks)-maximumBlocksInSlackMessage,
-		)
-		blocks = blocks[:maximumBlocksInSlackMessage]
+func buildMessageBodyBlocks(content messagecontent.Content) []slack.Block {
+	blocks := buildContentBlocks(content)
+	if content.MergeStatsText != "" {
+		blocks = append(blocks, buildMergeStatsLineBlock(content.MergeStatsText))
 	}
 	return blocks
 }
 
-func addNoPRsBlock(blocks []slack.Block, noPRsText string) []slack.Block {
-	return append(blocks,
-		slack.NewRichTextBlock("no_prs_block",
-			slack.NewRichTextSection(
-				slack.NewRichTextSectionTextElement(noPRsText, &slack.RichTextSectionTextStyle{}),
-			),
-		),
+func buildContentBlocks(content messagecontent.Content) []slack.Block {
+	var blocks []slack.Block
+	if content.NoOpenPRsText != "" {
+		blocks = append(blocks, buildNoOpenPRsBlock(content.NoOpenPRsText))
+	}
+	blocks = append(blocks, buildSectionBlocks(content)...)
+	return limitMaximumMessageSize(blocks)
+}
+
+type section struct {
+	blockIDFragment    string
+	heading            string
+	prSection          prview.PRSection
+	buildPRBulletPoint func(prview.PR) slack.RichTextElement
+}
+
+func buildSectionBlocks(content messagecontent.Content) []slack.Block {
+	sections := []section{
+		{"waiting_for_review", waitingForReviewHeading, content.WaitingForReview, buildOpenPRBulletPoint},
+		{"waiting_for_author", waitingForAuthorHeading, content.WaitingForAuthor, buildOpenPRBulletPoint},
+		{"ready_to_merge", readyToMergeHeading, content.ReadyToMerge, buildOpenPRBulletPoint},
+		{"in_merge_queue", inMergeQueueHeading, content.InMergeQueue, buildOpenPRBulletPoint},
+		{"merged", mergedPRsHeading, content.Merged, buildMergedPRBulletPoint},
+	}
+
+	var blocks []slack.Block
+	for _, section := range utilities.Filter(sections, sectionHasRows) {
+		blocks = append(blocks, buildSectionHeadingBlock(section))
+		blocks = append(blocks, buildSectionContentBlocks(section)...)
+	}
+	return blocks
+}
+
+func sectionHasRows(section section) bool {
+	return section.prSection.HasRows()
+}
+
+// A header block is the only message text larger than bold, and it carries its own vertical
+// padding, so nothing else separates the sections.
+func buildSectionHeadingBlock(section section) slack.Block {
+	return slack.NewHeaderBlock(
+		slack.NewTextBlockObject("plain_text", section.heading, true, false),
+		slack.HeaderBlockOptionBlockID("heading_"+section.blockIDFragment),
+		slack.HeaderBlockOptionLevel(2),
 	)
 }
 
-func addPRListBLock(blocks []slack.Block, heading string, prs []prparser.PR) []slack.Block {
-	return append(blocks,
-		slack.NewRichTextBlock("pr_list_heading",
-			slack.NewRichTextSection(
-				slack.NewRichTextSectionTextElement(heading, &slack.RichTextSectionTextStyle{Bold: true}),
-			),
-		),
-		makePRListBlockWithID(prs, "open_prs"),
-	)
-}
-
-func addRepositoryPRListBlocks(
-	blocks []slack.Block,
-	prsGroupedByRepository []messagecontent.PRsOfRepository,
-) []slack.Block {
-	for idx, group := range prsGroupedByRepository {
-		blocks = append(blocks,
-			slack.NewRichTextBlock("pr_list_heading_"+group.RepositoryLinkLabel,
-				slack.NewRichTextSection(
-					slack.NewRichTextSectionTextElement(group.HeadingPrefix, &slack.RichTextSectionTextStyle{Bold: true}),
-					slack.NewRichTextSectionLinkElement(
-						group.RepositoryLink, group.RepositoryLinkLabel, &slack.RichTextSectionTextStyle{Bold: true},
-					),
-					slack.NewRichTextSectionTextElement(":", &slack.RichTextSectionTextStyle{Bold: true}),
-				),
-			),
-		)
-		blocks = append(blocks, makePRListBlockWithID(group.PRs, "open_prs_"+group.RepositoryLinkLabel))
-
-		if idx < len(prsGroupedByRepository)-1 {
-			// adding spacing block between repositories
-			blocks = append(blocks,
-				slack.NewSectionBlock(slack.NewTextBlockObject("mrkdwn", " ", false, false), nil, nil),
-			)
+func buildSectionContentBlocks(section section) []slack.Block {
+	if len(section.prSection.Groups) == 0 {
+		return []slack.Block{
+			slack.NewRichTextBlock("section_"+section.blockIDFragment, buildRowList(section.prSection.Rows, section)),
 		}
 	}
+	var blocks []slack.Block
+	for repositoryPosition, group := range section.prSection.Groups {
+		// The repository's position identifies it, not its path: whether a block_id may hold
+		// the path's "/" is not documented.
+		blockID := fmt.Sprintf("section_%s_repository_%d", section.blockIDFragment, repositoryPosition+1)
+		blocks = append(blocks,
+			buildRepositorySubHeadingBlock(blockID+"_sub_heading", group.Repository),
+			slack.NewRichTextBlock(blockID, buildRowList(group.Rows, section)),
+		)
+	}
 	return blocks
 }
 
-func makePRListBlockWithID(openPRs []prparser.PR, blockID string) *slack.RichTextBlock {
-	var prBlocks []slack.RichTextElement
-	for _, pr := range openPRs {
-		prBlocks = append(prBlocks, buildPRBulletPointBlock(pr))
+// A context block renders smaller than a rich_text line, so the sub-heading doesn't
+// compete with the bold PR titles. GitHub repository names hold none of the characters mrkdwn
+// escapes: &, < and >.
+func buildRepositorySubHeadingBlock(blockID string, repository models.Repository) slack.Block {
+	subHeadingText := fmt.Sprintf("*<%s|%s>*", repository.GetPullsURL(), repository.Name)
+	return slack.NewContextBlock(blockID, slack.NewTextBlockObject("mrkdwn", subHeadingText, false, false))
+}
+
+func buildRowList(rows []prview.Row, section section) *slack.RichTextList {
+	return slack.NewRichTextList(
+		slack.RichTextListElementType("bullet"), 0,
+		utilities.Map(rows, func(row prview.Row) slack.RichTextElement { return buildBulletPoint(row, section) })...,
+	)
+}
+
+func buildBulletPoint(row prview.Row, section section) slack.RichTextElement {
+	switch row := row.(type) {
+	case prview.CollapsedRow:
+		return buildCollapsedRowBulletPoint(row)
+	default:
+		return section.buildPRBulletPoint(row.(prview.PR))
 	}
-	return slack.NewRichTextBlock(
-		blockID,
-		slack.NewRichTextList(slack.RichTextListElementType("bullet"), 0,
-			prBlocks...,
+}
+
+func buildCollapsedRowBulletPoint(row prview.CollapsedRow) slack.RichTextElement {
+	label := slack.NewRichTextSectionLinkElement(
+		row.GetSearchURL(), "🤖 "+row.GetAuthorLabel()+":",
+		&slack.RichTextSectionTextStyle{Bold: true},
+	)
+	numberLinks := utilities.Map(row.PRs, func(pr prview.PR) slack.RichTextSectionElement {
+		return slack.NewRichTextSectionLinkElement(
+			pr.GetHTMLURL(), fmt.Sprintf("#%d", pr.GetNumber()), &slack.RichTextSectionTextStyle{Bold: true},
+		)
+	})
+	var space slack.RichTextSectionElement = slack.NewRichTextSectionTextElement(" ", &slack.RichTextSectionTextStyle{})
+	labelAndNumberLinks := append([]slack.RichTextSectionElement{label}, numberLinks...)
+	return slack.NewRichTextSection(utilities.Intersperse(labelAndNumberLinks, space)...)
+}
+
+func buildNoOpenPRsBlock(noOpenPRsText string) slack.Block {
+	return slack.NewRichTextBlock("no_open_prs",
+		slack.NewRichTextSection(
+			slack.NewRichTextSectionTextElement(noOpenPRsText, &slack.RichTextSectionTextStyle{}),
 		),
 	)
 }
 
-func buildPRBulletPointBlock(pr prparser.PR) slack.RichTextElement {
-	var ageElements []slack.RichTextSectionElement
-
-	if pr.IsOldPR {
-		ageElements = append(ageElements,
-			slack.NewRichTextSectionTextElement(" 🚨 ", &slack.RichTextSectionTextStyle{}),
-			slack.NewRichTextSectionTextElement(pr.GetPRAgeDisplayText(), &slack.RichTextSectionTextStyle{Bold: true, Code: true}),
-		)
-	} else {
-		ageElements = append(ageElements,
-			slack.NewRichTextSectionTextElement(" "+pr.GetPRAgeDisplayText(), &slack.RichTextSectionTextStyle{Italic: true}),
-		)
-	}
-
-	prItemElements := []slack.RichTextSectionElement{}
-
-	linkStyle := &slack.RichTextSectionTextStyle{Bold: true, Strike: pr.IsClosedButNotMerged()}
-	prItemElements = append(prItemElements,
-		slack.NewRichTextSectionLinkElement(pr.GetHTMLURL(), pr.GetTitle(), linkStyle),
-	)
-	prItemElements = append(prItemElements, ageElements...)
-	prItemElements = append(prItemElements,
-		slack.NewRichTextSectionTextElement(" by ", &slack.RichTextSectionTextStyle{}),
-		getUserNameElement(pr),
-	)
-
-	prItemElements = append(prItemElements, getReviewersElements(pr)...)
-
-	if pr.IsMerged() {
-		prItemElements = append(prItemElements,
-			slack.NewRichTextSectionTextElement(" 🚀", &slack.RichTextSectionTextStyle{}),
-		)
-	}
-
-	return slack.NewRichTextSection(prItemElements...)
-}
-
-func getUserNameElement(pr prparser.PR) slack.RichTextSectionElement {
-	if pr.Author.SlackUserID != "" {
-		return slack.NewRichTextSectionUserElement(
-			pr.Author.SlackUserID, &slack.RichTextSectionTextStyle{},
-		)
-	}
-	return slack.NewRichTextSectionTextElement(
-		pr.Author.GetGitHubName(), &slack.RichTextSectionTextStyle{},
+// A context block in italics, like the footer, so the line reads as a note under the sections.
+// The text is sent unescaped: messagecontent's merge stats wording holds none of &, < and >, nor
+// an _ that would end the italics early.
+func buildMergeStatsLineBlock(mergeStatsText string) slack.Block {
+	return slack.NewContextBlock(
+		mergeStatsLineBlockID,
+		slack.NewTextBlockObject("mrkdwn", "_"+mergeStatsText+"_", false, false),
 	)
 }
 
-func getReviewersElements(pr prparser.PR) []slack.RichTextSectionElement {
+// <!date^…> renders the time in each reader's own timezone, and the pipe fallback is what a
+// client that cannot process it shows instead. A context block renders smaller and greyer than
+// a rich_text line, so the footer doesn't read as a fifth section.
+func buildUpdateTimeFooterBlock(generatedAt time.Time) slack.Block {
+	footerText := fmt.Sprintf(
+		"_Live, updated <!date^%d^{time}|%s UTC>_",
+		generatedAt.Unix(), generatedAt.UTC().Format("15:04"),
+	)
+	return slack.NewContextBlock(updateTimeFooterBlockID, slack.NewTextBlockObject("mrkdwn", footerText, false, false))
+}
+
+// The stored blocks re-send as stored, so none has to survive a round trip through slack-go's
+// block types. No cap: see [messagebuilder.spec.md § Doesn't Do](messagebuilder.spec.md#doesnt-do).
+func BuildMessageMarkedStale(sentBlocks json.RawMessage, generatedAt time.Time) (slack.Message, error) {
+	var sentBlockList []json.RawMessage
+	if err := json.Unmarshal(sentBlocks, &sentBlockList); err != nil {
+		return slack.Message{}, fmt.Errorf("failed to parse the sent blocks: %w", err)
+	}
+	if len(sentBlockList) == 0 {
+		return slack.Message{}, errors.New("no sent blocks to mark stale")
+	}
+	contentBlocks, err := utilities.MapWithError(utilities.Filter(sentBlockList, isNotUpdateTimeFooter), blockFromJSON)
+	if err != nil {
+		return slack.Message{}, fmt.Errorf("failed to parse a sent block: %w", err)
+	}
+	markedMessageBlocks := slices.Concat([]slack.Block{buildStalenessWarningBlock(generatedAt)}, contentBlocks)
+	return slack.NewBlockMessage(markedMessageBlocks...), nil
+}
+
+func isNotUpdateTimeFooter(sentBlock json.RawMessage) bool {
+	var identifiedBlock struct {
+		BlockID string `json:"block_id"`
+	}
+	// A block that does not parse is kept, for blockFromJSON to report
+	_ = json.Unmarshal(sentBlock, &identifiedBlock)
+	return identifiedBlock.BlockID != updateTimeFooterBlockID
+}
+
+// slack.BlockFromJSON keeps only the first block of an array (slack-go@v0.29.0/block_json.go).
+func blockFromJSON(sentBlock json.RawMessage) (slack.Block, error) {
+	return slack.BlockFromJSON(string(sentBlock))
+}
+
+// See [messagebuilder.spec.md § Behaviour](messagebuilder.spec.md#behaviour). A message marked stale is read days later, so the
+// fallback names the date too.
+func buildStalenessWarningBlock(generatedAt time.Time) slack.Block {
+	stalenessWarningText := fmt.Sprintf(
+		"_⚠️ Stale, updated <!date^%d^{date_pretty} at {time}|%s UTC>_",
+		generatedAt.Unix(), generatedAt.UTC().Format("Jan 2 15:04"),
+	)
+	return slack.NewContextBlock("", slack.NewTextBlockObject("mrkdwn", stalenessWarningText, false, false))
+}
+
+func limitMaximumMessageSize(blocks []slack.Block) []slack.Block {
+	maximumContentBlocks := maximumBlocksInSlackMessage - slotsForMergeStatsLine - slotsForFooterOrStalenessWarning
+	if len(blocks) <= maximumContentBlocks {
+		return blocks
+	}
+	log.Printf(
+		"Message content is too large (too many blocks: %v, dropping: %v)",
+		len(blocks), len(blocks)-maximumContentBlocks,
+	)
+	return blocks[:maximumContentBlocks]
+}
+
+func buildOpenPRBulletPoint(pr prview.PR) slack.RichTextElement {
+	elements := []slack.RichTextSectionElement{
+		slack.NewRichTextSectionLinkElement(
+			pr.GetHTMLURL(), pr.GetTitle(), &slack.RichTextSectionTextStyle{Bold: true},
+		),
+	}
+	elements = append(elements, buildAgeElements(pr)...)
+	elements = append(elements, buildShownAuthorsElements(pr)...)
+	staleApprovers, commenters := pr.ReviewerGroupsForOpenRow()
+	return slack.NewRichTextSection(append(
+		elements, getReviewersElements(pr.Approvers, staleApprovers, commenters, pr.MergeBlockers())...,
+	)...)
+}
+
+// A merged row shows when it landed instead of its age, so it carries neither the old-PR marker
+// nor the rocket the section heading already has. An unknown merge time drops that segment.
+func buildMergedPRBulletPoint(pr prview.PR) slack.RichTextElement {
+	elements := []slack.RichTextSectionElement{
+		slack.NewRichTextSectionLinkElement(
+			pr.GetHTMLURL(), pr.GetTitle(), &slack.RichTextSectionTextStyle{Bold: true},
+		),
+	}
+	if mergedText := pr.GetMergedText(); mergedText != "" {
+		elements = append(elements, slack.NewRichTextSectionTextElement(
+			" "+mergedText, &slack.RichTextSectionTextStyle{Italic: true},
+		))
+	}
+	elements = append(elements, buildShownAuthorsElements(pr)...)
+	return slack.NewRichTextSection(append(
+		elements, getReviewersElements(pr.Approvers, pr.StaleApprovers, pr.Commenters, nil)...,
+	)...)
+}
+
+func buildAgeElements(pr prview.PR) []slack.RichTextSectionElement {
+	if !pr.IsOldPR {
+		return []slack.RichTextSectionElement{
+			slack.NewRichTextSectionTextElement(
+				" "+pr.GetPRAgeDisplayText(), &slack.RichTextSectionTextStyle{Italic: true},
+			),
+		}
+	}
+	return []slack.RichTextSectionElement{
+		slack.NewRichTextSectionTextElement(" 🚨 ", &slack.RichTextSectionTextStyle{}),
+		slack.NewRichTextSectionTextElement(
+			pr.GetPRAgeDisplayText(), &slack.RichTextSectionTextStyle{Bold: true, Code: true},
+		),
+	}
+}
+
+func buildShownAuthorsElements(pr prview.PR) []slack.RichTextSectionElement {
+	authorSeparator := slack.RichTextSectionElement(
+		slack.NewRichTextSectionTextElement(", ", &slack.RichTextSectionTextStyle{}),
+	)
+	return slices.Concat(
+		[]slack.RichTextSectionElement{slack.NewRichTextSectionTextElement(" by ", &slack.RichTextSectionTextStyle{})},
+		utilities.Intersperse(utilities.Map(pr.ShownAuthors, getUserNameElement), authorSeparator),
+	)
+}
+
+func getUserNameElement(user prview.Collaborator) slack.RichTextSectionElement {
+	if user.SlackUserID != "" {
+		return slack.NewRichTextSectionUserElement(user.SlackUserID, &slack.RichTextSectionTextStyle{})
+	}
+	return slack.NewRichTextSectionTextElement(user.GetGitHubName(), &slack.RichTextSectionTextStyle{})
+}
+
+// Takes the groups from its callers: an open row splits them by next action, a merged row doesn't.
+func getReviewersElements(
+	approvers, staleApprovers, commenters []prview.Collaborator, mergeBlockers []prview.MergeBlocker,
+) []slack.RichTextSectionElement {
 	return utilities.Map(
-		prparser.GetReviewersTextSegments(pr.Approvers, pr.Commenters),
+		prview.GetReviewersTextSegments(approvers, staleApprovers, commenters, mergeBlockers),
 		func(segment string) slack.RichTextSectionElement {
 			return slack.NewRichTextSectionTextElement(segment, &slack.RichTextSectionTextStyle{})
 		},

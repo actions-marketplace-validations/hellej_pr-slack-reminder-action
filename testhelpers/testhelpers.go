@@ -1,10 +1,14 @@
 package testhelpers
 
 import (
+	"bytes"
 	"encoding/json"
 	"math/rand"
 	"os"
+	"strings"
 	"time"
+
+	"github.com/hellej/pr-slack-reminder-action/internal/utilities"
 )
 
 func AsPointer[T any](v T) *T {
@@ -40,4 +44,10 @@ func LoadJSONFromFile[T any](filePath string, target *T) error {
 	}
 
 	return nil
+}
+
+func LogLinesStartingWith(logOutput *bytes.Buffer, prefix string) []string {
+	return utilities.Filter(strings.Split(logOutput.String(), "\n"), func(line string) bool {
+		return strings.HasPrefix(line, prefix)
+	})
 }

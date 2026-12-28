@@ -5,9 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hellej/pr-slack-reminder-action/internal/apiclients/retry"
+	"github.com/hellej/pr-slack-reminder-action/testhelpers/retryhelpers"
 )
 
 type recordingTransport struct {
@@ -44,28 +50,22 @@ type testResponseData struct {
 	P0 *testAliasData `json:"p0"`
 }
 
-func withoutRetryDelay(t *testing.T) {
-	t.Helper()
-	original := retryDelay
-	retryDelay = 0
-	t.Cleanup(func() { retryDelay = original })
-}
-
 func TestGraphQLDo(t *testing.T) {
-	withoutRetryDelay(t)
+	retryPolicy, _ := retryhelpers.SkipAndRecordWaits()
 
 	tests := []struct {
-		name                string
-		status              int
-		responseBody        string
-		aliases             []string
-		expectedAttempts    int
-		expectedErrorClass  string
-		expectedErrorAlias  string
-		expectedErrorType   string
-		expectedErrorCode   string
-		expectedFieldErrors []fieldError
-		expectedData        testResponseData
+		name                 string
+		status               int
+		responseBody         string
+		aliases              []string
+		expectedAttempts     int
+		expectedErrorClass   string
+		expectedErrorAlias   string
+		expectedErrorType    string
+		expectedErrorCode    string
+		expectedErrorMessage string
+		expectedFieldErrors  []fieldError
+		expectedData         testResponseData
 	}{
 		{
 			name:             "data is decoded when there are no errors",
@@ -169,13 +169,14 @@ func TestGraphQLDo(t *testing.T) {
 			expectedData: testResponseData{P0: &testAliasData{Number: 42}},
 		},
 		{
-			name:               "error without a path is a query error",
-			status:             200,
-			responseBody:       `{"data":null,"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`,
-			aliases:            []string{"r0"},
-			expectedAttempts:   1,
-			expectedErrorClass: "query",
-			expectedErrorType:  "RATE_LIMITED",
+			name:                 "error without a path is a query error",
+			status:               200,
+			responseBody:         `{"data":null,"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`,
+			aliases:              []string{"r0"},
+			expectedAttempts:     1,
+			expectedErrorClass:   "query",
+			expectedErrorType:    "RATE_LIMITED",
+			expectedErrorMessage: "query error: RATE_LIMITED API rate limit exceeded",
 		},
 		{
 			name:   "error rooted at query is a query error",
@@ -183,10 +184,11 @@ func TestGraphQLDo(t *testing.T) {
 			responseBody: `{"errors":[{"path":["query","repository","notAField"],` +
 				`"extensions":{"code":"undefinedField"},` +
 				`"message":"Field 'notAField' doesn't exist on type 'Repository'"}]}`,
-			aliases:            []string{"r0"},
-			expectedAttempts:   1,
-			expectedErrorClass: "query",
-			expectedErrorCode:  "undefinedField",
+			aliases:              []string{"r0"},
+			expectedAttempts:     1,
+			expectedErrorClass:   "query",
+			expectedErrorCode:    "undefinedField",
+			expectedErrorMessage: "query error: undefinedField Field 'notAField' doesn't exist on type 'Repository'",
 		},
 		{
 			name:   "error rooted at an unknown alias is a query error",
@@ -226,19 +228,27 @@ func TestGraphQLDo(t *testing.T) {
 			expectedErrorClass: "query",
 		},
 		{
-			name:               "server error is retried once and then fails",
-			status:             502,
+			name:               "server error is tried 3 times and then fails",
+			status:             500,
 			responseBody:       `{"message":"Server Error"}`,
 			aliases:            []string{"r0"},
-			expectedAttempts:   2,
+			expectedAttempts:   3,
 			expectedErrorClass: "transport",
 		},
 		{
-			name:               "rate limit status is retried once and then fails",
+			name:               "client error just below the server errors fails without a retry",
+			status:             499,
+			responseBody:       `{"message":"Client Closed Request"}`,
+			aliases:            []string{"r0"},
+			expectedAttempts:   1,
+			expectedErrorClass: "transport",
+		},
+		{
+			name:               "rate limit status is tried 3 times and then fails",
 			status:             429,
 			responseBody:       `{"message":"Too Many Requests"}`,
 			aliases:            []string{"r0"},
-			expectedAttempts:   2,
+			expectedAttempts:   3,
 			expectedErrorClass: "transport",
 		},
 		{
@@ -258,11 +268,11 @@ func TestGraphQLDo(t *testing.T) {
 			expectedErrorClass: "transport",
 		},
 		{
-			name:               "unparseable body is retried once and then fails",
+			name:               "unparseable body is tried 3 times and then fails",
 			status:             200,
 			responseBody:       `<html>not json</html>`,
 			aliases:            []string{"r0"},
-			expectedAttempts:   2,
+			expectedAttempts:   3,
 			expectedErrorClass: "transport",
 		},
 	}
@@ -270,13 +280,16 @@ func TestGraphQLDo(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			transport := &recordingTransport{status: tt.status, responseBody: tt.responseBody}
-			client := graphqlClient{transport: transport}
+			client := graphqlClient{transport: transport, retryPolicy: retryPolicy}
 
 			var data testResponseData
 			fieldErrors, err := client.Do(context.Background(), "query{}", nil, tt.aliases, &data)
 
 			assertErrorClass(t, err, tt.expectedErrorClass, tt.expectedErrorAlias, tt.expectedErrorType, tt.expectedErrorCode)
 			assertFieldErrors(t, fieldErrors, tt.expectedFieldErrors)
+			if tt.expectedErrorMessage != "" {
+				assertEqualStrings(t, "error message", err.Error(), tt.expectedErrorMessage)
+			}
 
 			if transport.calls != tt.expectedAttempts {
 				t.Errorf("expected %d attempts, got %d", tt.expectedAttempts, transport.calls)
@@ -284,6 +297,76 @@ func TestGraphQLDo(t *testing.T) {
 			assertAliasData(t, "r0", data.R0, tt.expectedData.R0)
 			assertAliasData(t, "p0", data.P0, tt.expectedData.P0)
 		})
+	}
+}
+
+func TestGraphQLDoFailsOnMalformedAliasedData(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+	}{
+		{name: "data is not an object", data: `[]`},
+		{name: "rate limit is not an object", data: `{"rateLimit":"exhausted"}`},
+		{name: "alias node is not an object", data: `{"r0":7}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			transport := &recordingTransport{status: 200, responseBody: `{"data":` + tt.data + `}`}
+			client := graphqlClient{transport: transport, retryPolicy: retry.DefaultPolicy()}
+
+			var data aliasedData[testAliasData]
+			_, err := client.Do(context.Background(), "query{}", nil, []string{"r0"}, &data)
+
+			if err == nil || !strings.HasPrefix(err.Error(), "error decoding GraphQL response data") {
+				t.Fatalf("expected a decode error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestHTTPGraphQLTransportPostsAuthenticatedJSON(t *testing.T) {
+	var receivedRequest *http.Request
+	var receivedBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedRequest = r
+		receivedBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"message":"Server Error"}`))
+	}))
+	defer server.Close()
+	transport := newHTTPGraphQLTransport("test-token")
+	transport.endpoint = server.URL
+
+	status, responseBody, err := transport.Post(context.Background(), []byte(`{"query":"query{}"}`))
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if status != http.StatusBadGateway || string(responseBody) != `{"message":"Server Error"}` {
+		t.Errorf("got status %d and body %s, expected the server's 502 response", status, responseBody)
+	}
+	if receivedRequest.Method != http.MethodPost || string(receivedBody) != `{"query":"query{}"}` {
+		t.Errorf("server received %s %s, expected the posted query", receivedRequest.Method, receivedBody)
+	}
+	expectedValueByHeader := map[string]string{
+		"Authorization": "Bearer test-token",
+		"Content-Type":  "application/json",
+		"User-Agent":    graphqlUserAgent,
+	}
+	for header, expected := range expectedValueByHeader {
+		assertEqualStrings(t, header+" header", receivedRequest.Header.Get(header), expected)
+	}
+}
+
+func TestHTTPGraphQLTransportFailsWhenTheServerIsUnreachable(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	transport := newHTTPGraphQLTransport("test-token")
+	transport.endpoint = server.URL
+	server.Close()
+
+	if _, _, err := transport.Post(context.Background(), []byte(`{}`)); err == nil {
+		t.Error("expected an error, got nil")
 	}
 }
 
@@ -366,7 +449,7 @@ func assertEqualStrings(t *testing.T, name, actual, expected string) {
 }
 
 func TestGraphQLDoRetrySucceeds(t *testing.T) {
-	withoutRetryDelay(t)
+	retryPolicy, _ := retryhelpers.SkipAndRecordWaits()
 
 	tests := []struct {
 		name            string
@@ -391,7 +474,7 @@ func TestGraphQLDoRetrySucceeds(t *testing.T) {
 				tt.firstAttempt,
 				{status: 200, responseBody: `{"data":{"r0":{"number":3}}}`},
 			}}
-			client := graphqlClient{transport: transport}
+			client := graphqlClient{transport: transport, retryPolicy: retryPolicy}
 
 			var data testResponseData
 			fieldErrors, err := client.Do(context.Background(), "query{}", nil, []string{"r0"}, &data)
@@ -410,8 +493,44 @@ func TestGraphQLDoRetrySucceeds(t *testing.T) {
 	}
 }
 
+type hangingOnceTransport struct {
+	calls int
+}
+
+func (t *hangingOnceTransport) Post(ctx context.Context, body []byte) (int, json.RawMessage, error) {
+	t.calls++
+	if t.calls == 1 {
+		<-ctx.Done()
+		return 0, nil, ctx.Err()
+	}
+	return 200, json.RawMessage(`{"data":{"r0":{"number":3}}}`), nil
+}
+
+func TestGraphQLDoRetriesAnAttemptCutOffByItsDeadline(t *testing.T) {
+	retryPolicy, recorder := retryhelpers.SkipAndRecordWaits()
+	retryPolicy.AttemptTimeout = 20 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	transport := &hangingOnceTransport{}
+	client := graphqlClient{transport: transport, retryPolicy: retryPolicy}
+
+	var data testResponseData
+	_, err := client.Do(ctx, "query{}", nil, []string{"r0"}, &data)
+
+	if err != nil {
+		t.Fatalf("expected the second attempt to succeed, got %v", err)
+	}
+	if transport.calls != 2 {
+		t.Errorf("expected 2 attempts, got %d", transport.calls)
+	}
+	if waits := recorder.RequestedWaits(); len(waits) != 1 || waits[0] != 2*time.Second {
+		t.Errorf("expected one 2s wait, got %v", waits)
+	}
+	assertAliasData(t, "r0", data.R0, &testAliasData{Number: 3})
+}
+
 func TestGraphQLDoReturnsMostSevereError(t *testing.T) {
-	withoutRetryDelay(t)
+	retryPolicy, _ := retryhelpers.SkipAndRecordWaits()
 
 	pullRequestNotFound := `{"type":"NOT_FOUND","path":["p3","pullRequest"],"message":"no pull request"}`
 	repositoryForbidden := `{"type":"FORBIDDEN","path":["p7"],"message":"no access"}`
@@ -458,7 +577,7 @@ func TestGraphQLDoReturnsMostSevereError(t *testing.T) {
 				`{"data":{"p0":{"number":42}},"errors":[%s]}`, strings.Join(tt.responseErrors, ","),
 			)
 			transport := &recordingTransport{status: 200, responseBody: responseBody}
-			client := graphqlClient{transport: transport}
+			client := graphqlClient{transport: transport, retryPolicy: retryPolicy}
 
 			var data testResponseData
 			_, err := client.Do(context.Background(), "query{}", nil, []string{"p0", "p3", "p7"}, &data)
@@ -469,13 +588,9 @@ func TestGraphQLDoReturnsMostSevereError(t *testing.T) {
 }
 
 func TestGraphQLDoStopsRetryingOnCancelledContext(t *testing.T) {
-	original := retryDelay
-	retryDelay = 5 * time.Second
-	t.Cleanup(func() { retryDelay = original })
-
 	ctx, cancel := context.WithCancel(context.Background())
 	transport := &cancellingTransport{cancel: cancel}
-	client := graphqlClient{transport: transport}
+	client := graphqlClient{transport: transport, retryPolicy: retry.DefaultPolicy()}
 
 	_, err := client.Do(ctx, "query{}", nil, []string{"r0"}, &testResponseData{})
 
@@ -500,10 +615,10 @@ func (t *cancellingTransport) Post(ctx context.Context, body []byte) (int, json.
 }
 
 func TestGraphQLDoPostsQueryAndVariables(t *testing.T) {
-	withoutRetryDelay(t)
+	retryPolicy, _ := retryhelpers.SkipAndRecordWaits()
 
 	transport := &recordingTransport{status: 200, responseBody: `{"data":{}}`}
-	client := graphqlClient{transport: transport}
+	client := graphqlClient{transport: transport, retryPolicy: retryPolicy}
 
 	query := "query($owner0:String!){ r0: repository(owner:$owner0) { name } }"
 	variables := map[string]any{"owner0": "testowner"}
@@ -521,5 +636,29 @@ func TestGraphQLDoPostsQueryAndVariables(t *testing.T) {
 	assertEqualStrings(t, "query", posted.Query, query)
 	if posted.Variables["owner0"] != "testowner" {
 		t.Errorf("expected variable owner0 to be testowner, got %v", posted.Variables["owner0"])
+	}
+}
+
+func TestOnlyAForbiddenFieldErrorIsErrForbidden(t *testing.T) {
+	forbidden := fieldError{alias: "p0", errorType: "FORBIDDEN", message: "Resource not accessible by integration"}
+	tests := []struct {
+		name     string
+		err      error
+		target   error
+		expected bool
+	}{
+		{"a FORBIDDEN field error, wrapped and joined", errors.Join(errors.New("other"), fmt.Errorf("PR 1: %w", forbidden)), ErrForbidden, true},
+		{"a FORBIDDEN field error against another sentinel", forbidden, ErrNoArtifactFound, false},
+		{"another field error", fieldError{alias: "p0", errorType: "RESOURCE_LIMITS_EXCEEDED"}, ErrForbidden, false},
+		{"a FORBIDDEN pull request error", pullRequestError{alias: "p0", errorType: "FORBIDDEN"}, ErrForbidden, false},
+		{"a transport error", transportError{status: 403, err: errors.New("forbidden")}, ErrForbidden, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := errors.Is(tt.err, tt.target); got != tt.expected {
+				t.Errorf("errors.Is(err, %v) = %v, expected %v", tt.target, got, tt.expected)
+			}
+		})
 	}
 }

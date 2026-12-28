@@ -1,0 +1,144 @@
+{
+  "schemaVersion": 1,
+  "messagePostedAt": "1970-01-01T00:00:00Z",
+  "messageRef": {
+    "channelId": "C12345678",
+    "messageTs": "1234567890.123456"
+  },
+  "trackedPRs": null,
+  "canvasContentHash": "",
+  "lastWrittenMessage": {
+    "blocks": [
+      {
+        "type": "header",
+        "text": {
+          "type": "plain_text",
+          "text": "🚀 Recently merged",
+          "emoji": true
+        },
+        "block_id": "heading_merged",
+        "level": 2
+      },
+      {
+        "type": "rich_text",
+        "block_id": "section_merged",
+        "elements": [
+          {
+            "type": "rich_text_list",
+            "elements": [
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "link",
+                    "url": "https://github.com/test-org/test-repo/pulls?q=is%3Apr+is%3Amerged+author%3Aapp%2Fdependabot",
+                    "text": "🤖 dependabot:",
+                    "style": {
+                      "bold": true
+                    }
+                  },
+                  {
+                    "type": "text",
+                    "text": " ",
+                    "style": {}
+                  },
+                  {
+                    "type": "link",
+                    "url": "https://github.com/test-org/test-repo/pull/96",
+                    "text": "#96",
+                    "style": {
+                      "bold": true
+                    }
+                  },
+                  {
+                    "type": "text",
+                    "text": " ",
+                    "style": {}
+                  },
+                  {
+                    "type": "link",
+                    "url": "https://github.com/test-org/test-repo/pull/95",
+                    "text": "#95",
+                    "style": {
+                      "bold": true
+                    }
+                  }
+                ]
+              }
+            ],
+            "style": "bullet",
+            "indent": 0,
+            "border": 0,
+            "offset": 0
+          }
+        ]
+      }
+    ],
+    "summaryText": "Nothing waiting for review 🎉",
+    "generatedAt": "1970-01-01T00:00:00Z"
+  },
+  "mergedPRCache": [
+    {
+      "Number": 96,
+      "Title": "Bump dependency 96",
+      "HTMLURL": "https://github.com/test-org/test-repo/pull/96",
+      "CreatedAt": "1970-01-01T00:00:00Z",
+      "UpdatedAt": "0001-01-01T00:00:00Z",
+      "State": "closed",
+      "Merged": true,
+      "Draft": false,
+      "Labels": [
+        "label-no-filter-names"
+      ],
+      "Author": {
+        "Login": "dependabot[bot]",
+        "Name": ""
+      },
+      "MergedAt": "1970-01-01T00:00:00Z",
+      "Repository": {
+        "Owner": "test-org",
+        "Name": "test-repo"
+      },
+      "ApprovedByUsers": null,
+      "CommentedByUsers": null,
+      "SnoozedUntil": null,
+      "HasThreadWaitingForAuthor": false,
+      "Conflicting": false,
+      "HasOutstandingChangesRequest": false,
+      "FirstReadyForReviewEventAt": null,
+      "FirstReviewAt": null,
+      "HasCompleteReviewerInfo": true
+    },
+    {
+      "Number": 95,
+      "Title": "Bump dependency 95",
+      "HTMLURL": "https://github.com/test-org/test-repo/pull/95",
+      "CreatedAt": "1970-01-01T00:00:00Z",
+      "UpdatedAt": "0001-01-01T00:00:00Z",
+      "State": "closed",
+      "Merged": true,
+      "Draft": false,
+      "Labels": [
+        "label-no-filter-names"
+      ],
+      "Author": {
+        "Login": "dependabot[bot]",
+        "Name": ""
+      },
+      "MergedAt": "1970-01-01T00:00:00Z",
+      "Repository": {
+        "Owner": "test-org",
+        "Name": "test-repo"
+      },
+      "ApprovedByUsers": null,
+      "CommentedByUsers": null,
+      "SnoozedUntil": null,
+      "HasThreadWaitingForAuthor": false,
+      "Conflicting": false,
+      "HasOutstandingChangesRequest": false,
+      "FirstReadyForReviewEventAt": null,
+      "FirstReviewAt": null,
+      "HasCompleteReviewerInfo": true
+    }
+  ]
+}

@@ -1,12 +1,19 @@
-[![CI](https://github.com/hellej/pr-slack-reminder-action/actions/workflows/ci.yml/badge.svg)](https://github.com/hellej/pr-slack-reminder-action/actions/workflows/ci.yml) [![Build](https://github.com/hellej/pr-slack-reminder-action/actions/workflows/build.yml/badge.svg)](https://github.com/hellej/pr-slack-reminder-action/actions/workflows/build.yml) [![Coverage Status](https://coveralls.io/repos/github/hellej/pr-slack-reminder-action/badge.svg?branch=main)](https://coveralls.io/github/hellej/pr-slack-reminder-action?branch=main)
+[![CI](https://github.com/hellej/pr-slack-reminder-action/actions/workflows/ci.yml/badge.svg)](https://github.com/hellej/pr-slack-reminder-action/actions/workflows/ci.yml) [![Coverage Status](https://coveralls.io/repos/github/hellej/pr-slack-reminder-action/badge.svg?branch=main)](https://coveralls.io/github/hellej/pr-slack-reminder-action?branch=main) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/hellej/pr-slack-reminder-action/badge)](https://scorecard.dev/viewer/?uri=github.com/hellej/pr-slack-reminder-action) [![Release](https://img.shields.io/github/v/release/hellej/pr-slack-reminder-action)](https://github.com/hellej/pr-slack-reminder-action/releases) [![Marketplace](https://img.shields.io/badge/marketplace-pr--slack--reminder-blue?logo=github)](https://github.com/marketplace/actions/pr-slack-reminder) [![License](https://img.shields.io/github/license/hellej/pr-slack-reminder-action)](LICENSE)
 
 # PR Slack Reminder Action
 
-This GitHub Action sends a friendly Slack reminder about open Pull Requests. The Slack message contains a list of PRs with (optional) highlighting for the old ones and can be set to auto-update as PRs get reviewed or merged.
+This GitHub Action sends a friendly Slack reminder about open Pull Requests. The message groups the PRs by status (waiting for review, waiting for author, ready to merge, recently merged) and can be set to auto-update as statuses of the PRs change.
 
 ### Example Output
 
 <img src="docs/examples/example_1.png" alt="Example Slack message" width="600" style="border: 1px solid #ddd; border-radius: 4px; padding: 8px;">
+
+<details>
+<summary>Grouped by repository</summary>
+
+<img src="docs/examples/example_1_grouped.png" alt="Example Slack message grouped by repository" width="600" style="border: 1px solid #ddd; border-radius: 4px; padding: 8px;">
+
+</details>
 
 ## GitHub's Built-in vs This Action
 
@@ -14,25 +21,19 @@ You may not need this action; GitHub provides [built-in scheduled reminders for 
 
 **When to use GitHub's built-in reminders:**
 
-- Your team structure aligns well with GitHub teams
-- The CODEOWNERS files of your repositories accurately match your team structure (-> reviews are automatically requested from the right people)
-- You're okay with the 5 repository limit per reminder
-- You don't need custom message content or formatting
-- You don't need different filtering options for each repository
-- You prefer a GUI (github.com) for setting up the reminders (as opposed to YAML)
+- Your GitHub teams and CODEOWNERS files match your team
+- You monitor 5 repositories or fewer
+- You prefer setting up reminders in a GUI over YAML
 
 **What's special about this action:**
 
-- Monitor up to 30 repositories
-- Option to ["refresh" the latest PR reminder](#3-advanced-setup-with-update-mode-enabled) when PRs get reviewed or merged (with run-mode: `update`)
+- Monitor up to 30 repositories, with global and repository specific filters
+- Option to ["refresh" the latest PR reminder](#3-update-mode-enabled) when PRs get opened, reviewed or merged
+- Option to keep a [Slack canvas](#pr-tracker-canvas) updated as a live PR tracker
 - Snooze individual PRs with a [`/snooze` comment](#-tips)
-- Highlight old PRs that need attention (with optional age threshold input)
-- Concise review status info for each PR with emojis (incl. approvers & commenters)
-- More customizable message content
-- Global and repository specific filters
-- Anyone can set this up (no need to be a GitHub team maintainer)
-- No need for official GitHub team setup
-- No need for perfect CODEOWNERS files to get reminded about the right PRs
+- Highlight old PRs that need attention
+- Weekly merge stats
+- Anyone can set it up: no GitHub teams, team maintainer rights or CODEOWNERS files needed
 
 ## Getting Started
 
@@ -58,7 +59,7 @@ jobs:
   remind:
     runs-on: ubuntu-latest
     steps:
-      - uses: hellej/pr-slack-reminder-action@v1
+      - uses: hellej/pr-slack-reminder-action@v3
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -80,7 +81,7 @@ jobs:
   remind:
     runs-on: ubuntu-latest
     steps:
-      - uses: hellej/pr-slack-reminder-action@v1
+      - uses: hellej/pr-slack-reminder-action@v3
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -93,7 +94,6 @@ jobs:
             alice: U1234567890
             kronk: U2345678901
             charlie: U3456789012
-          pr-list-heading: "We have <pr_count> PRs waiting for review! 👀"
           no-prs-message: "🎉 All caught up! No PRs waiting for review."
           old-pr-threshold-hours: 48
           filters: |
@@ -103,20 +103,12 @@ jobs:
             }
           repository-filters: |
             backend: {"labels": ["ready-for-review"], "ignored-authors": ["intern-bot"]}
-            mobile-app: {}
+            mobile-app: {} # skips the global filters for this repo
 ```
 
-(^ PRs from `mobile-app` repo won't be filtered by the global filters)
+#### 3. Update Mode Enabled
 
-#### 3. Advanced Setup with Update Mode Enabled
-
-Setup where the latest message is also updated when PRs get reviewed/merged.
-PRs that were merged since the original message are shown with 🚀 emoji suffix.
-However, the updated message will not contain new PRs published since the original message.
-
-Example:
-
-<img src="docs/examples/example_2.png" alt="Example Slack message" width="600" style="border: 1px solid #ddd; border-radius: 4px; padding: 8px;">
+Setup where the latest message is also updated when PRs get reviewed, merged or opened.
 
 ```yaml
 name: PR Reminder
@@ -127,20 +119,29 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [closed, ready_for_review]
+    types: [opened, reopened, closed, ready_for_review, converted_to_draft, review_requested, enqueued, dequeued]
   pull_request_review:
-    types: [submitted]
+    types: [submitted, dismissed]
   issue_comment:
+    types: [created, deleted]
+  workflow_run:
+    workflows: ["CI"] # the workflows running your required checks
+    types: [completed]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'scheduled' || 'other' }}
+  cancel-in-progress: false
 
 jobs:
   send-or-update-pr-reminder:
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
+      checks: read
       issues: read
       actions: read
     steps:
-      - uses: hellej/pr-slack-reminder-action@v1
+      - uses: hellej/pr-slack-reminder-action@v3
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -151,7 +152,7 @@ jobs:
         with:
           name: pr-slack-reminder-state
           path: pr-slack-reminder-state.json
-          retention-days: 1
+          retention-days: 4
 ```
 
 ## ➡️ Inputs
@@ -160,20 +161,23 @@ jobs:
 | ----------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `slack-bot-token`                   | ✅       | Slack bot token for sending messages<br>Example: `${{ secrets.SLACK_BOT_TOKEN }}`                                                                                                          |
 | `github-token`                      | ✅       | GitHub token for repository access<br>Example: `${{ secrets.GITHUB_TOKEN }}`                                                                                                               |
-| `github-token-for-state`            | ❌       | GitHub token that has read access to artifacts of the current repository (i.e. actions: read). Only needed if the run-mode is `update` and if the default github-token misses permissions. |
+| `github-token-for-state`            | ❌       | GitHub token that can read the state artifact (`actions: read`). Only needed if `github-token` lacks that permission |
 | `run-mode`                          | ❌       | Run mode: `post` (default) posts a new reminder; `update` refreshes an existing reminder                                                                                                   |
-| `state-artifact-name`               | ❌       | Name of the artifact containing state from previous run (used when `run-mode` is `update`)<br>Default: `pr-slack-reminder-state`                                                           |
+| `state-artifact-name`               | ❌       | Name of the artifact holding state from previous runs<br>Default: `pr-slack-reminder-state` |
 | `slack-channel-name`                | ❌       | Slack channel name (use this OR `slack-channel-id`)                                                                                                                                        |
 | `slack-channel-id`                  | ❌       | Slack channel ID (use this OR `slack-channel-name`)<br>Example: `C1234567890`                                                                                                              |
 | `github-repositories`               | ❌       | Repositories to monitor (max 30) - defaults to current repo<br>Example:<br>`owner/repo1`<br>`owner/repo2`                                                                                  |
 | `filters`                           | ❌       | Global filters (JSON)<br>Example:<br>`{"authors": ["alice"], "ignored-labels": ["wip"]}`                                                                                                   |
 | `repository-filters`                | ❌       | Repository-specific filters<br>Example:<br>`repo1: {"labels": ["bug"]}`<br>`repo2: {"ignored-authors": ["bot"]}`                                                                           |
 | `github-user-slack-user-id-mapping` | ❌       | Map of GitHub usernames to Slack user IDs<br>Example:<br>`alice: U1234567890`<br>`kronk: U2345678901`                                                                                      |
-| `pr-list-heading`                   | ❌       | Message heading (`<pr_count>` gets replaced)<br>Default: `There are <pr_count> open PRs 👀`                                                                                                |
-| `no-prs-message`                    | ❌       | Message when no PRs are found (if not set, no empty message gets sent)<br>Example: `All caught up! 🎉`                                                                                     |
-| `old-pr-threshold-hours`            | ❌       | PR age in hours after which a PR is highlighted as old with alarm emoji and bold age text (defaults to `96`)                                                                               |
-| `group-by-repository`               | ❌       | Group PRs by repository with repository headings (defaults to `false`). When enabled, `pr-list-heading` is ignored.                                                                        |
-| `pr-tracker-canvas-link`            | ❌       | Link to a Slack canvas to keep updated with a live tracker of open, work-in-progress and recently merged PRs (see [PR Tracker Canvas](#-pr-tracker-canvas)). Leave empty to disable (default).              |
+| `no-prs-message`                    | ❌       | Line to show above the sections when no open PRs are found (defaults to `No open PRs - happy coding! 🎉`). Set it to `""` to show no line<br>Example: `All caught up! 🎉` |
+| `old-pr-threshold-hours`            | ❌       | PR age in hours after which a PR is highlighted as old with alarm emoji and bold age text (defaults to `96`). Weekends don't count |
+| `group-by-repository`               | ❌       | Group PRs by repository with repository sub-headings in each section (defaults to `false`).                                                                                               |
+| `collapse-prs-from-authors`         | ❌       | GitHub logins whose PRs collapse into one row of linked PR numbers per author, in every section with 2 or more of them (defaults to `dependabot[bot]` and `renovate[bot]`). With `show-assignees-as-authors` on, a PR with assignees keeps its own row and doesn't count. Set it to `""` to collapse nothing<br>Example:<br>`dependabot[bot]`<br>`renovate[bot]` |
+| `show-merged-prs-in-message`        | ❌       | Show the recently merged PRs section in the message (defaults to `true`). Set it to `false` to hide the merged section. The [PR Tracker Canvas](#pr-tracker-canvas) keeps its merged section either way |
+| `show-merge-stats-in-message`       | ❌       | Post mode only. Unset, posts on a Monday (UTC) carry the merge stats line. `true` puts it on every post, `false` on none. Update runs keep whatever line the post had |
+| `show-assignees-as-authors`         | ❌       | Show a PR's assignees as its authors (defaults to `false`), such as when an automation opens PRs under one account on someone's behalf.|
+| `pr-tracker-canvas-link`            | ❌       | Link to a Slack canvas to keep updated with a live tracker of open, draft and recently merged PRs (see [PR Tracker Canvas](#pr-tracker-canvas)). Leave empty to disable (default).              |
 
 ### Filter Options
 
@@ -187,38 +191,18 @@ Both `filters` and `repository-filters` support:
 
 ⚠️ **Note**: You cannot use both `authors` and `ignored-authors` in the same filter.
 
-## 📋 PR Tracker Canvas
+## PR Tracker Canvas
 
-Optional: keep a Slack canvas updated with a live view of the PRs across all monitored repositories. The reminder message is transient and never lists drafts; the canvas is persistent, readable on demand, and has sections for work-in-progress and recently merged PRs too.
+Optional: keep a Slack canvas updated with a live view of open, draft and recently merged PRs across all monitored repositories. The canvas is filtered by the same inputs as the scheduled reminder message. Every run rewrites it.
 
-The canvas is rewritten on every run of the action, in both `post` and `update` mode.
+<img src="docs/examples/example_canvas.png" alt="Example PR tracker canvas" width="600" style="border: 1px solid #ddd; border-radius: 4px; padding: 8px;">
 
-```markdown
-## Open
-
-- **[Add pagination to the PR listing](https://github.com/test-org/test-repo/pull/1)** _5 hours ago_ by Alice Anderson (✅ Dana Davis / 💬 Erin Evans)
-- **[Bump the Slack SDK](https://github.com/test-org/repo-two/pull/2)** _30 minutes ago_ by Bob Brown
-
-## WIP
-
-- **[Spike: replace mux with chi](https://github.com/test-org/test-repo/pull/3)** by Carol Clark `updated 5 hours ago`
-
-## Merged
-
-- **[Bump the Slack SDK](https://github.com/test-org/repo-two/pull/2)** _merged 5 hours ago_ by Bob Brown 🚀
-- **[Drop the REST fallback](https://github.com/test-org/test-repo/pull/9)** _merged 3 days ago_ by Alice Anderson 🚀
-
----
-
-_Updated 2026-08-08 06:15 UTC_
-```
-
-Open PRs are listed oldest first, WIP PRs by most recent activity, merged PRs by most recent merge. Drafts with no activity for 60 days are left out. The merged section lists at most 15 PRs merged within the last 7 days, and names no reviewers.
+It has the same sections as the message, plus draft PRs.
 
 ### Setup
 
 1. Add a canvas tab to the channel that gets the reminders.
-2. Give the canvas a title, the action never sets one.
+2. Give the canvas a title.
 3. Open that canvas → ⋮ → **Copy link**.
 4. Paste the link into `pr-tracker-canvas-link`:
 
@@ -231,17 +215,13 @@ to be in the same channel as the canvas to have write access.
 
 ### Good to know
 
-- ⚠️ The action owns the whole canvas. Every run replaces all of its content, so anything typed there by hand is lost. Keep notes on a second canvas.
-- The canvas notifies nobody. Authors and reviewers are shown as plain GitHub names, never as Slack mentions, because every run would otherwise re-notify all of them.
-- These inputs shape the canvas too: `github-repositories`, `filters`, `repository-filters`, `old-pr-threshold-hours`, `group-by-repository` and `/snooze` comments. `pr-list-heading`, `no-prs-message` and `github-user-slack-user-id-mapping` don't apply, the canvas has fixed headings and no mentions.
-- A failing canvas update fails the run, but never stops the reminder message from being sent or updated.
+- ⚠️ The action owns the whole canvas. A write replaces all of its content, so anything typed there by hand survives only until the next write.
+- A canvas that shows duplicated headings or PR rows is a rendering artifact in the Slack client, not corrupted data. Reload the canvas to see its real content (Cmd + R or Ctrl + R).
 
 ## 💡 Tips
 
-- **Highlight old PRs**: Set a reasonable `old-pr-threshold-hours` to highlight stale PRs (consider weekends too)
 - **Snooze a PR**: Comment `/snooze for 3 days` (or `/snooze PR reminder for 3 days`) on a PR to temporarily hide it from reminders. To unsnooze, delete the comment or post `/snooze for 0 days`.
-- **Use cron scheduling**: Run reminders at times that work for your team (avoid weekends!)
-- **Customize messages**: Make the reminders fit your team's culture
+- **Customize the empty-day message**: Set `no-prs-message` to fit your team's culture, or to `""` for no message on days with nothing to show
 
 ## 💬 Slack Bot Token Scopes
 
@@ -252,7 +232,7 @@ The bot token needs the scopes below. The bot must also be a member of the targe
 | `chat:write`       | ✅ Always                                                     | Sending, updating and deleting the reminder message     |
 | `channels:read`   | Only with `slack-channel-name` for a **public** channel     | Looking up the channel ID by name                       |
 | `groups:read`     | Only with `slack-channel-name` for a **private** channel    | Looking up the channel ID by name                        |
-| `canvases:write`  | Only with `pr-tracker-canvas-link`                          | Replacing the content of the [PR tracker canvas](#-pr-tracker-canvas) |
+| `canvases:write`  | Only with `pr-tracker-canvas-link`                          | Replacing the content of the [PR tracker canvas](#pr-tracker-canvas) |
 
 💡 You can skip `channels:read`/`groups:read` entirely by using `slack-channel-id` instead of `slack-channel-name` - then only `chat:write` is needed.
 
@@ -267,9 +247,12 @@ If you're using the default `GITHUB_TOKEN`, grant these via the job's `permissio
 ```yaml
 permissions:
   pull-requests: read # listing/fetching PRs and reviews
+  checks: read # reading required check status (not needed in a public repository)
   issues: read # reading PR comments (incl. /snooze comments)
-  actions: read # only needed for run-mode: update - downloading the previous run's state artifact
+  actions: read # downloading the state artifact (update mode, stale marking, merge stats)
 ```
+
+> If your commits carry commit statuses, e.g. from an external CI, also grant `statuses: read`. A missing permission shows as a warning on the run page.
 
 ### Option 1: Default Token (Single Repository)
 
@@ -284,8 +267,8 @@ github-token: ${{ secrets.GITHUB_TOKEN }}
 For better security and granular permissions, especially when monitoring multiple repositories, using a GitHub App is the recommended approach.
 
 1.  **Create a GitHub App** in your organization or personal account settings.
-2.  **Give it necessary permissions** (e.g., "read" access to PRs).
-3.  **Install the app** on the repositories you want to monitor. During installation, you can choose to grant access to **all repositories** (of your organization) or only to **specific ones**. For better security, it's recommended to select only the repositories you intend to monitor.
+2.  **Give it necessary permissions** (e.g., "read" access to PRs and Checks, plus Commit statuses if your commits carry them).
+3.  **Install the app** on the repositories you want to monitor.
 4.  **Add the App ID and Private Key** as secrets in the repository where your workflow runs.
 5.  **Use a token generation action** (like `actions/create-github-app-token`) in your workflow to generate a temporary token.
 
@@ -310,7 +293,7 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
       - name: Send PR Reminder
-        uses: hellej/pr-slack-reminder-action@v1
+        uses: hellej/pr-slack-reminder-action@v3
         with:
           github-token: ${{ steps.generate-token.outputs.token }}
           slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}

@@ -26,6 +26,9 @@ Ask the user what no amount of reading can supply:
 
 - The problem, and who has it
 - What is out of scope
+- Whether the work lands on `main` or on a feature branch and a PR. [AGENTS.md § Git](../../../AGENTS.md#git), a
+  mandatory read, defaults to `main`, so ask whenever the request leaves it open. The plan records `main` or "a feature
+  branch and a PR", never a branch name: any branch works, such as a new cloud session's default
 - Constraints already settled: input names, "no new inputs", must land before another plan
 - Where the plan file goes: `.local/plans/` (gitignored) or `docs/plans/` (committed)
 
@@ -38,15 +41,12 @@ They become the plan's first section.
 
 ## The Facts File
 
-[`docs/third-party-facts.md`](../../../docs/third-party-facts.md) holds what past plans
-confirmed about APIs outside this repo.
+[`docs/third-party-facts.md`](../../../docs/third-party-facts.md) follows
+[AGENTS.md § Third-party Facts](../../../AGENTS.md#third-party-facts). Reading that section is mandatory.
 
-- Grep its `##` headings before fanning out. An entry answers a question, or narrows it to
-  "confirm this still holds at the version `go.mod` pins now"
+- Check it before fanning out. An entry answers a question, or narrows it to "confirm this
+  still holds at the version `go.mod` pins now"
 - You write it, as you write the plan. Sub-agents report a fact and its source
-- File what outlives the plan: a method's shape, a scope, a limit, an approach the API
-  cannot support
-- Dead ends above all. Nothing else records them
 
 ## Research Fan-out
 
@@ -62,13 +62,18 @@ parallel, one question area each:
 
 Don't fan out what one grep answers.
 
+Never brief a researcher to read past plans for how a plan looks. See
+the [plan skill § Past Plans Are Not Examples](../plan/SKILL.md#past-plans-are-not-examples).
+
 ## Draft
 
-Write the plan file per the plan skill's Structure.
+Write the plan file per the [plan skill § Structure](../plan/SKILL.md#structure).
 
-Cite every third-party claim in the plan itself, at the point that depends on it, per that
-skill's read sequence. The critic takes a cited claim as settled, so citing is what keeps
+Cite every third-party claim in the plan itself, at the point that depends on it, per the
+[plan skill § Mandatory Pre-Plan Read Sequence](../plan/SKILL.md#mandatory-pre-plan-read-sequence). The critic takes a cited claim as settled, so citing is what keeps
 rounds cheap.
+
+Before spawning the critic, re-read the draft against the [plan skill § Structure](../plan/SKILL.md#structure) and [plan skill § Style](../plan/SKILL.md#style).
 
 ## Rounds
 
@@ -80,21 +85,30 @@ rounds cheap.
    - **Verify**: out to a researcher, at the same time. Neither of these needs you. An
      answer that outlives the plan goes to the facts file
    - **Fix**: you revise the plan, once the answers are in
-3. Revise, then re-review. That is one more round
-4. Three rounds maximum. At the cap, hand back with the open findings named and the plan
+3. Revise, then re-review. That is one more round. Revise so the plan reads as if the finding
+   never happened, and cut what the round grew
+4. On the critic's first `PASS`, spawn `prose-clarity-checker`, with
+   `run_in_background: false`. It reads the plan as the implementer will: without the
+   research or the code. Brief it with the plan file path, to read in full, since the
+   whole file is new prose. Tell it you revise the plan, not an implementer
+   - Apply its medium findings yourself, then continue it with `SendMessage` to re-check the
+     rewritten sentences. No `plan-critic` re-review and no round spent, unless a rewrite
+     changes a step's scope, size or order. Then it is a `Fix`: re-review, one more round
+   - Its nits go to [§ Nits On a Pass](#nits-on-a-pass)
+5. Three rounds maximum. At the cap, hand back with the open findings named and the plan
    as it stands
 
 Ask before you edit. An answer can redirect a step, and a `Fix` you already applied to it
 is then work done twice. A `Verify` that comes back against the plan does the same, so a
 claim stays marked until its answer lands and no step builds on it in the meantime.
 
-Done is a `PASS` with no `Verify` outstanding and no `Ask` unanswered. Open nits do not
-hold the plan.
+Done is a `PASS` from `plan-critic` and no medium finding from `prose-clarity-checker`,
+with no `Verify` outstanding and no `Ask` unanswered. Open nits do not hold the plan.
 
-Agent definitions load at session start. If `plan-critic` is not registered yet, spawn
-`general-purpose`, paste the agent file's body into the prompt, and tell it to invoke the
-`plan` and `writing` skills first. `general-purpose` gets neither the body nor the
-`skills:` preload.
+Agent definitions load at session start. If an agent this section names is not registered
+yet, spawn `general-purpose`, paste the agent file's body into the prompt, and tell it to
+invoke each skill its `skills:` line lists first. `general-purpose` gets neither the body
+nor the `skills:` preload.
 
 ### Nits On a Pass
 
@@ -126,7 +140,8 @@ take more than one batch. Rounds are what the user has to sit through, so spend 
 
 ## Continue Agents, Never Respawn
 
-- After round 1, continue the existing `plan-critic` with `SendMessage`
+- After round 1, continue the existing `plan-critic` with `SendMessage`. Same for
+  `prose-clarity-checker` once spawned
 - A fresh critic re-checks claims it already confirmed and re-raises findings you resolved
   two rounds ago
 - Researchers are one question each and normally finish for good. Continue one only to
@@ -165,6 +180,12 @@ Report to the user:
 
 Leave `status: draft` unless the user said `ready`. Do not start implementing: that is a
 separate run of the [implement skill](../implement/SKILL.md).
+
+### The Plan's PR
+
+When round 0 decided on a feature branch and a PR, push the final plan and open a draft PR
+with the [pr skill](../pr/SKILL.md). In the PR description, `## Open` lists what is still open
+before implementing.
 
 ## What the Run Taught
 

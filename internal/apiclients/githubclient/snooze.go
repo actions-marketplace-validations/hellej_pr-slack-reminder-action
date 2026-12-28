@@ -4,6 +4,7 @@ import (
 	"log"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -12,16 +13,14 @@ var snoozeRegex = regexp.MustCompile(`(?i)^/snooze(?:\s+pr[\s-]*reminder)?\s+for
 const maxSnoozeDays = 365
 
 func parseSnoozeComment(body string, createdAt time.Time) *time.Time {
-	matches := snoozeRegex.FindStringSubmatch(body)
+	matches := snoozeRegex.FindStringSubmatch(strings.TrimSpace(body))
 	if matches == nil {
 		return nil
 	}
 
 	days, err := strconv.Atoi(matches[1])
-	if err != nil {
-		return nil
-	}
-	if days > maxSnoozeDays {
+	isBeyondIntRange := err != nil
+	if isBeyondIntRange || days > maxSnoozeDays {
 		days = maxSnoozeDays
 	}
 

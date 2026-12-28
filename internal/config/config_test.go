@@ -1,8 +1,11 @@
 package config_test
 
 import (
+	"errors"
 	"fmt"
 	"log"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,7 +21,6 @@ const (
 	TestDefaultRunMode      = "post"
 	TestSlackChannelName    = "test-channel"
 	TestSlackChannelID      = "C1234567890"
-	TestPRListHeading       = "PRs needing attention"
 	TestNoPRsMessage        = "No PRs found!"
 	TestOldPRThresholdHours = 24
 	TestDefaultRepository   = "test-org/test-repo"
@@ -109,7 +111,6 @@ type MinimalConfigOptions struct {
 	SkipGithubToken      bool // Skip setting github-token
 	SkipSlackBotToken    bool // Skip setting slack-bot-token
 	SkipSlackChannelName bool // Skip setting slack-channel-name
-	SkipPRListHeading    bool // Skip setting pr-list-heading
 }
 
 func (h *ConfigTestHelpers) setupMinimalValidConfig(opts ...MinimalConfigOptions) {
@@ -139,9 +140,6 @@ func (h *ConfigTestHelpers) setupMinimalValidConfig(opts ...MinimalConfigOptions
 	}
 	if !options.SkipSlackChannelName {
 		h.setInput(config.InputSlackChannelName, TestSlackChannelName)
-	}
-	if !options.SkipPRListHeading {
-		h.setInput(config.InputPRListHeading, TestPRListHeading)
 	}
 }
 
@@ -181,10 +179,6 @@ func TestGetConfig_MinimalValid(t *testing.T) {
 	if cfg.SlackChannelName != TestSlackChannelName {
 		t.Errorf("Expected SlackChannelName '%s', got '%s'", TestSlackChannelName, cfg.SlackChannelName)
 	}
-	if cfg.ContentInputs.PRListHeading != TestPRListHeading {
-		t.Errorf("Expected PRListHeading '%s', got '%s'", TestPRListHeading, cfg.ContentInputs.PRListHeading)
-	}
-
 	if len(cfg.Repositories) != 1 {
 		t.Fatalf("Expected 1 repository, got %d", len(cfg.Repositories))
 	}
@@ -293,13 +287,6 @@ func TestGetConfig_MissingRequiredInputs(t *testing.T) {
 				SkipSlackBotToken: true,
 			},
 			expectedErrMsg: "required input slack-bot-token is not set",
-		},
-		{
-			name: "missing PR list heading",
-			setupOptions: MinimalConfigOptions{
-				SkipPRListHeading: true,
-			},
-			expectedErrMsg: "pr-list-heading is required when group-by-repository is false",
 		},
 		{
 			name: "missing slack channel",
@@ -1163,5 +1150,186 @@ func TestGetConfig_PRTrackerCanvasLink(t *testing.T) {
 				t.Errorf("Expected PRTrackerCanvasID '%s', got '%s'", tt.expectedID, cfg.PRTrackerCanvasID)
 			}
 		})
+	}
+}
+
+func TestGetConfig_CollapsePRsFromAuthors(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    *string
+		expected []string
+	}{
+		{name: "unset input applies no default", input: nil, expected: []string{}},
+		{name: "explicitly empty input collapses nothing", input: new(""), expected: []string{}},
+		{
+			name:     "semicolon separated",
+			input:    new("dependabot[bot]; renovate[bot]"),
+			expected: []string{"dependabot[bot]", "renovate[bot]"},
+		},
+		{
+			name:     "newline separated",
+			input:    new("dependabot[bot]\nrenovate[bot]\n"),
+			expected: []string{"dependabot[bot]", "renovate[bot]"},
+		},
+		{
+			name:     "empty item between separators is dropped",
+			input:    new("dependabot[bot];;renovate[bot]"),
+			expected: []string{"dependabot[bot]", "renovate[bot]"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newConfigTestHelpers(t)
+			h.setupMinimalValidConfig()
+			if tt.input != nil {
+				h.setInput(config.InputCollapsePRsFromAuthors, *tt.input)
+			}
+
+			cfg, err := config.GetConfig()
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if !slices.Equal(cfg.ContentInputs.CollapsePRsFromAuthors, tt.expected) {
+				t.Errorf("Expected CollapsePRsFromAuthors %q, got %q", tt.expected, cfg.ContentInputs.CollapsePRsFromAuthors)
+			}
+		})
+	}
+}
+
+func TestGetConfig_ShowMergedPRsInMessage(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    *string
+		expected bool
+	}{
+		{name: "unset input shows the section", input: nil, expected: true},
+		{name: "explicitly empty input shows the section", input: new(""), expected: true},
+		{name: "false hides the section", input: new("false"), expected: false},
+		{name: "true shows the section", input: new("true"), expected: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newConfigTestHelpers(t)
+			h.setupMinimalValidConfig()
+			if tt.input != nil {
+				h.setInput(config.InputShowMergedPRsInMessage, *tt.input)
+			}
+
+			cfg, err := config.GetConfig()
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if cfg.ContentInputs.ShowMergedPRsInMessage != tt.expected {
+				t.Errorf("Expected ShowMergedPRsInMessage %v, got %v", tt.expected, cfg.ContentInputs.ShowMergedPRsInMessage)
+			}
+		})
+	}
+}
+
+func TestGetConfig_ShowMergedPRsInMessage_Invalid(t *testing.T) {
+	h := newConfigTestHelpers(t)
+	h.setupMinimalValidConfig()
+	h.setInput(config.InputShowMergedPRsInMessage, "sometimes")
+
+	_, err := config.GetConfig()
+
+	if !errors.Is(err, strconv.ErrSyntax) {
+		t.Errorf("Expected an error wrapping strconv.ErrSyntax, got %v", err)
+	}
+}
+
+func TestGetConfig_ShowAssigneesAsAuthors(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    *string
+		expected bool
+	}{
+		{name: "unset input is off", input: nil, expected: false},
+		{name: "explicitly empty input is off", input: new(""), expected: false},
+		{name: "true", input: new("true"), expected: true},
+		{name: "false", input: new("false"), expected: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newConfigTestHelpers(t)
+			h.setupMinimalValidConfig()
+			if tt.input != nil {
+				h.setInput(config.InputShowAssigneesAsAuthors, *tt.input)
+			}
+
+			cfg, err := config.GetConfig()
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if cfg.ContentInputs.ShowAssigneesAsAuthors != tt.expected {
+				t.Errorf("Expected ShowAssigneesAsAuthors %v, got %v", tt.expected, cfg.ContentInputs.ShowAssigneesAsAuthors)
+			}
+		})
+	}
+}
+
+func TestGetConfig_ShowAssigneesAsAuthors_Invalid(t *testing.T) {
+	h := newConfigTestHelpers(t)
+	h.setupMinimalValidConfig()
+	h.setInput(config.InputShowAssigneesAsAuthors, "sometimes")
+
+	_, err := config.GetConfig()
+
+	if !errors.Is(err, strconv.ErrSyntax) {
+		t.Errorf("Expected an error wrapping strconv.ErrSyntax, got %v", err)
+	}
+}
+
+func TestGetConfig_ShowMergeStatsInMessage(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    *string
+		expected *bool
+	}{
+		{name: "unset input leaves the choice to the run", input: nil, expected: nil},
+		{name: "explicitly empty input leaves the choice to the run", input: new(""), expected: nil},
+		{name: "true", input: new("true"), expected: new(true)},
+		{name: "false", input: new("false"), expected: new(false)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newConfigTestHelpers(t)
+			h.setupMinimalValidConfig()
+			if tt.input != nil {
+				h.setInput(config.InputShowMergeStatsInMessage, *tt.input)
+			}
+
+			cfg, err := config.GetConfig()
+			if err != nil {
+				t.Fatalf("Expected no error, got: %v", err)
+			}
+			if !reflect.DeepEqual(cfg.ContentInputs.ShowMergeStatsInMessage, tt.expected) {
+				t.Errorf("Expected ShowMergeStatsInMessage %v, got %v",
+					describeOptionalBool(tt.expected), describeOptionalBool(cfg.ContentInputs.ShowMergeStatsInMessage))
+			}
+		})
+	}
+}
+
+func describeOptionalBool(value *bool) string {
+	if value == nil {
+		return "unset"
+	}
+	return strconv.FormatBool(*value)
+}
+
+func TestGetConfig_ShowMergeStatsInMessage_Invalid(t *testing.T) {
+	h := newConfigTestHelpers(t)
+	h.setupMinimalValidConfig()
+	h.setInput(config.InputShowMergeStatsInMessage, "mondays")
+
+	_, err := config.GetConfig()
+
+	if !errors.Is(err, strconv.ErrSyntax) {
+		t.Errorf("Expected an error wrapping strconv.ErrSyntax, got %v", err)
 	}
 }

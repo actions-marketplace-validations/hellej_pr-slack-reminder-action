@@ -16,7 +16,7 @@ inputs: {
     required: true,
   },
   github-token-for-state: {
-    description: 'GitHub token that has read access to artifacts of the current repository (i.e. actions: read). Only needed if the run-mode is `update` and if the default github-token misses permissions.',
+    description: 'GitHub token that can read the state artifact (i.e. actions: read), which `update` needs and `post` reads for the previous message and merge stats. Only needed if the default github-token misses permissions.',
     required: false,
   },
   run-mode: {
@@ -25,7 +25,7 @@ inputs: {
     default: 'post',
   },
   state-artifact-name: {
-    description: 'Name of the artifact containing state from previous runs (required when run-mode is update)',
+    description: 'Name of the artifact containing state from previous runs (required when run-mode is update; post reads it to mark the previous message stale and compare the merge stats against the week before)',
     required: false,
     default: 'pr-slack-reminder-state',
   },
@@ -53,22 +53,37 @@ inputs: {
     description: 'Mapping of GitHub usernames to Slack user IDs (e.g., "alice: U08RWPGNCUX\\nbob: U08RWPGNWER")',
     required: false,
   },
-  pr-list-heading: {
-    description: 'Main heading of the message to send (`<pr_count>` gets replaced)',
-    required: false,
-    default: 'There are <pr_count> open PRs 👀',
-  },
   no-prs-message: {
-    description: 'Message to send when there are no open PRs',
+    description: 'Text to show in the message when there are no open PRs',
     required: false,
+    default: 'No open PRs - happy coding! 🎉',
   },
   old-pr-threshold-hours: {
-    description: 'PR age in hours after which a PR is highlighted as old (with alarm emoji and bold age text)',
+    description: 'PR age in hours after which a PR is highlighted as old (with alarm emoji and bold age text). Age counts from when the PR was first marked ready for review, or from its creation if it was never a draft. The hours are weekday hours: Saturdays and Sundays (UTC) are left out',
     required: false,
     default: '96',
   },
   group-by-repository: {
-    description: 'Group PRs by repository with repository headings. When enabled, pr-list-heading is ignored.',
+    description: 'Group PRs by repository with repository sub-headings.',
+    required: false,
+    default: 'false',
+  },
+  collapse-prs-from-authors: {
+    description: 'Line break separated list of GitHub logins whose PRs collapse into one row of linked PR numbers per author, wherever 2 or more of them share a section. With show-assignees-as-authors on, a PR with assignees keeps its own row and does not count. Set to "" to collapse nothing.',
+    required: false,
+    default: "dependabot[bot]\nrenovate[bot]",
+  },
+  show-merged-prs-in-message: {
+    description: 'Show the recently merged PRs section in the message. The PR tracker canvas keeps its merged section either way.',
+    required: false,
+    default: 'true',
+  },
+  show-merge-stats-in-message: {
+    description: 'Post mode only. Unset: Monday posts (UTC) carry a merge stats line. true: every post does. false: no post does.',
+    required: false,
+  },
+  show-assignees-as-authors: {
+    description: "Show a PR's assignees as its authors, such as when an automation opens PRs under one account on someone's behalf. An assignee's own approval still counts, as on GitHub.",
     required: false,
     default: 'false',
   },

@@ -8,6 +8,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/hellej/pr-slack-reminder-action/internal/utilities"
 )
 
 func inputNameAsEnv(name string) string {
@@ -64,7 +66,7 @@ func GetInputInt(name string) (int, error) {
 	}
 	parsed, err := strconv.Atoi(val)
 	if err != nil {
-		return 0, fmt.Errorf("error parsing input %s as integer: %v", name, err)
+		return 0, fmt.Errorf("error parsing input %s as integer: %w", name, err)
 	}
 	return parsed, nil
 }
@@ -73,15 +75,31 @@ func GetInputInt(name string) (int, error) {
 // and returns the parsed value.
 // Returns false if the environment variable is not set.
 func GetInputBool(name string) (bool, error) {
+	return GetInputBoolOr(name, false)
+}
+
+// Like GetInputBool, but an unset or empty input returns defaultValue.
+func GetInputBoolOr(name string, defaultValue bool) (bool, error) {
 	val := GetInput(name)
 	if val == "" {
-		return false, nil
+		return defaultValue, nil
 	}
 	parsed, err := strconv.ParseBool(val)
 	if err != nil {
-		return false, fmt.Errorf("error parsing input %s as boolean: %v", name, err)
+		return false, fmt.Errorf("error parsing input %s as boolean: %w", name, err)
 	}
 	return parsed, nil
+}
+
+func GetInputOptionalBool(name string) (*bool, error) {
+	if GetInput(name) == "" {
+		return nil, nil
+	}
+	parsed, err := GetInputBool(name)
+	if err != nil {
+		return nil, err
+	}
+	return &parsed, nil
 }
 
 func GetInputList(name string) []string {
@@ -93,19 +111,17 @@ func GetInputList(name string) []string {
 	if strings.Contains(val, ";") {
 		separator = ";" // for more convenient local testing
 	}
-	lines := strings.Split(val, separator)
-	for i, line := range lines {
-		lines[i] = strings.TrimSpace(line)
-	}
-	return lines
+	return utilities.Map(strings.Split(val, separator), strings.TrimSpace)
 }
 
 func GetInputMapping(inputName string) (map[string]string, error) {
-	name := inputNameAsEnv(inputName)
-	mapping := make(map[string]string)
-	val := os.Getenv(name)
+	return parseMapping(inputName, os.Getenv(inputNameAsEnv(inputName)))
+}
+
+func parseMapping(inputName string, val string) (map[string]string, error) {
+	valueByKey := make(map[string]string)
 	if val == "" {
-		return mapping, nil
+		return valueByKey, nil
 	}
 	separator := "\n"
 	if strings.Contains(val, ";") {
@@ -127,8 +143,8 @@ func GetInputMapping(inputName string) (map[string]string, error) {
 		if key == "" || value == "" {
 			return nil, fmt.Errorf("invalid mapping key or value for %s: '%s'", inputName, line)
 		}
-		mapping[key] = value
+		valueByKey[key] = value
 	}
 
-	return mapping, nil
+	return valueByKey, nil
 }

@@ -19,8 +19,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
-  pull-requests: read
+  contents: read
 
 jobs:
   lint-and-unit-tests:
@@ -69,6 +68,8 @@ jobs:
     name: Release
     runs-on: ubuntu-latest
     needs: e2e-tests
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
@@ -102,7 +103,7 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: Notify Slack
-        uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d #v4.0.0
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa #v4.1.0
         with:
           method: chat.postMessage
           token: ${{ secrets.DEV_SLACK_TOKEN }}

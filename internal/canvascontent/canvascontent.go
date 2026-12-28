@@ -1,6 +1,6 @@
-// Package canvascontent structures parsed PRs into the three sections a PR tracker canvas
-// shows: open PRs, work-in-progress (draft) PRs and recently merged PRs. It carries no
-// rendering, that belongs to canvasbuilder.
+// Package canvascontent structures PR views into the sections a PR tracker canvas shows: the
+// open PRs bucketed by next action, work-in-progress (draft) PRs and recently merged PRs.
+// It carries no rendering, that belongs to canvasbuilder.
 package canvascontent
 
 import (
@@ -8,105 +8,131 @@ import (
 	"time"
 
 	"github.com/hellej/pr-slack-reminder-action/internal/config"
-	"github.com/hellej/pr-slack-reminder-action/internal/prparser"
+	"github.com/hellej/pr-slack-reminder-action/internal/prview"
 	"github.com/hellej/pr-slack-reminder-action/internal/utilities"
 )
 
-// Drafts untouched for longer than this are left off the canvas.
+// Drafts inactive longer than this are left off the canvas.
 const MaxDraftPRInactivity = 60 * 24 * time.Hour
 
+// How many drafts without recent activity the WIP section shows.
+const MaxInactiveWIPPRs = 5
+
 type Content struct {
-	OpenPRs                      []prparser.PR
-	OpenPRsGroupedByRepository   []prparser.RepositoryPRs
-	GroupedByRepository          bool
-	WIPPRs                       []prparser.PR
-	WIPPRsGroupedByRepository    []prparser.RepositoryPRs
-	MergedPRs                    []prparser.PR
-	MergedPRsGroupedByRepository []prparser.RepositoryPRs
-	OpenPRsCapped                bool
-	WIPPRsCapped                 bool
-	MergedPRsUnavailable         bool
-	GeneratedAt                  time.Time
+	ReadyToMerge         prview.PRSection
+	InMergeQueue         prview.PRSection
+	WaitingForAuthor     prview.PRSection
+	WaitingForReview     prview.PRSection
+	WIP                  prview.PRSection
+	Merged               prview.PRSection
+	GroupedByRepository  bool
+	OpenPRsCapped        bool
+	WIPPRsCapped         bool
+	MergedPRsUnavailable bool
+	GeneratedAt          time.Time
 }
 
 type GetContentOptions struct {
-	// Reported by the fetch, never derived from how many PRs reach the canvas.
-	OpenPRsCapped bool
-	WIPPRsCapped  bool
-	// Set when the merged PR fetch failed, so the section can say so instead of claiming
-	// that nothing was merged.
+	OpenPRsCapped        bool
+	WIPPRsCapped         bool
 	MergedPRsUnavailable bool
-	// The moment the canvas is generated: shown in the footer and used as "now" when
-	// pruning inactive drafts.
-	GeneratedAt time.Time
+	GeneratedAt          time.Time
 }
 
-// GetContent splits the given PRs into an open section and a work-in-progress section, and takes
-// the merged section from its own list. Open PRs keep their given order (oldest first); WIP PRs
-// are ordered most recent activity first, with long-inactive ones dropped; merged PRs are ordered
-// newest merge first. Each section is bucketed by repository when configured, in that same order.
+// GetContent splits the given PRs into the four open sections and a work-in-progress section,
+// and takes the merged section from its own list. Open PRs are bucketed by next action,
+// each bucket oldest first, the waiting for review bucket putting its PRs with stale approvers
+// ahead of the rest; WIP PRs are ordered most recent activity first, with long-inactive ones
+// dropped and the rest of the drafts without recent activity capped at MaxInactiveWIPPRs;
+// merged PRs are ordered newest merge first. Each section is bucketed by repository when
+// configured, in that same order.
 func GetContent(
-	prs []prparser.PR,
-	mergedPRs []prparser.PR,
+	prs []prview.PR,
+	mergedPRs []prview.PR,
 	contentInputs config.ContentInputs,
 	options GetContentOptions,
 ) Content {
-	sortedOpenPRs := prparser.SortPRsOldestToNewest(utilities.Filter(prs, isOpen))
+	sortedOpenPRs := prview.SortPRsOldestToNewest(utilities.Filter(prs, prview.PR.IsOpen))
 	activeDrafts := utilities.Filter(
-		utilities.Filter(prs, isDraft),
+		utilities.Filter(prs, prview.PR.IsDraft),
 		isActiveEnoughForCanvas(options.GeneratedAt),
 	)
-	sortedActiveDraftPRs := prparser.SortPRsNewestFirst(activeDrafts, lastActivityAt)
-	sortedMergedPRs := prparser.SortPRsNewestFirst(mergedPRs, func(pr prparser.PR) *time.Time {
+	sortedActiveDraftPRs := prview.SortPRsNewestFirst(activeDrafts, prview.PR.LastActivityAt)
+	wipPRs := withInactiveDraftsCapped(sortedActiveDraftPRs, options.GeneratedAt)
+	sortedMergedPRs := prview.SortPRsNewestFirst(mergedPRs, func(pr prview.PR) *time.Time {
 		return pr.GetMergedAt()
 	})
 
-	log.Printf(
-		"Putting %d open pull requests, %d work-in-progress pull requests and %d merged pull requests on the canvas",
-		len(sortedOpenPRs), len(sortedActiveDraftPRs), len(sortedMergedPRs),
+	readyToMerge := prsWhoseNextActionIs(sortedOpenPRs, prview.NextActionReadyToMerge)
+	inMergeQueue := prsWhoseNextActionIs(sortedOpenPRs, prview.NextActionInMergeQueue)
+	waitingForAuthor := prsWhoseNextActionIs(sortedOpenPRs, prview.NextActionWaitingForAuthor)
+	waitingForReview := prview.SortPRsWithStaleApproversFirst(
+		prsWhoseNextActionIs(sortedOpenPRs, prview.NextActionWaitingForReview),
 	)
 
-	content := Content{
+	log.Printf(
+		"Putting %d ready to merge, %d in merge queue, %d waiting for author and %d waiting for review "+
+			"pull requests, %d work-in-progress pull requests and %d merged pull requests on the canvas, "+
+			"leaving out %d inactive work-in-progress pull requests",
+		len(readyToMerge), len(inMergeQueue), len(waitingForAuthor), len(waitingForReview),
+		len(wipPRs), len(sortedMergedPRs),
+		len(sortedActiveDraftPRs)-len(wipPRs),
+	)
+
+	return Content{
+		ReadyToMerge:         newPRSection(readyToMerge, contentInputs),
+		InMergeQueue:         newPRSection(inMergeQueue, contentInputs),
+		WaitingForAuthor:     newPRSection(waitingForAuthor, contentInputs),
+		WaitingForReview:     newPRSection(waitingForReview, contentInputs),
+		WIP:                  newPRSection(wipPRs, contentInputs),
+		Merged:               newPRSection(sortedMergedPRs, contentInputs),
 		GroupedByRepository:  contentInputs.GroupByRepository,
 		OpenPRsCapped:        options.OpenPRsCapped,
 		WIPPRsCapped:         options.WIPPRsCapped,
 		MergedPRsUnavailable: options.MergedPRsUnavailable,
 		GeneratedAt:          options.GeneratedAt,
 	}
-
-	// Each list is already in its section's order, so bucketing it in that order puts the
-	// repository holding the section's leading PR first.
-	if contentInputs.GroupByRepository {
-		content.OpenPRsGroupedByRepository = prparser.GroupPRsByRepositoriesInGivenOrder(sortedOpenPRs)
-		content.WIPPRsGroupedByRepository = prparser.GroupPRsByRepositoriesInGivenOrder(sortedActiveDraftPRs)
-		content.MergedPRsGroupedByRepository = prparser.GroupPRsByRepositoriesInGivenOrder(sortedMergedPRs)
-		return content
-	}
-	content.OpenPRs = sortedOpenPRs
-	content.WIPPRs = sortedActiveDraftPRs
-	content.MergedPRs = sortedMergedPRs
-	return content
 }
 
-// Unknown activity is not staleness, so a draft without an update time is kept.
-func isActiveEnoughForCanvas(generatedAt time.Time) func(prparser.PR) bool {
-	inactiveBefore := generatedAt.Add(-MaxDraftPRInactivity)
-	return func(pr prparser.PR) bool {
-		updatedAt := pr.GetUpdatedAt()
-		return updatedAt.IsZero() || !updatedAt.Before(inactiveBefore)
+func prsWhoseNextActionIs(
+	sortedOpenPRs []prview.PR,
+	nextAction prview.PRNextAction,
+) []prview.PR {
+	return utilities.Filter(sortedOpenPRs, func(pr prview.PR) bool {
+		return pr.GetNextAction() == nextAction
+	})
+}
+
+func newPRSection(sortedPRs []prview.PR, contentInputs config.ContentInputs) prview.PRSection {
+	if !contentInputs.GroupByRepository {
+		return prview.PRSection{Rows: prview.RowsCollapsingPRsFromAuthors(sortedPRs, contentInputs.CollapsePRsFromAuthors)}
+	}
+	return prview.PRSection{
+		Groups: utilities.Map(
+			prview.GroupPRsByRepositoriesInGivenOrder(sortedPRs),
+			func(group prview.RepositoryPRs) prview.RepositoryRows {
+				return prview.RepositoryRows{
+					Repository: group.Repository,
+					Rows:       prview.RowsCollapsingPRsFromAuthors(group.PRs, contentInputs.CollapsePRsFromAuthors),
+				}
+			},
+		),
 	}
 }
 
-// Names the update time as the activity the WIP section sorts on, and spells the unknown case
-// as the nil SortPRsNewestFirst documents. A zero time would sort last on its own, being year 1.
-func lastActivityAt(pr prparser.PR) *time.Time {
-	updatedAt := pr.GetUpdatedAt()
-	if updatedAt.IsZero() {
-		return nil
+func isActiveEnoughForCanvas(generatedAt time.Time) func(prview.PR) bool {
+	return func(pr prview.PR) bool {
+		return pr.IsActiveAsOf(generatedAt, MaxDraftPRInactivity)
 	}
-	return &updatedAt
 }
 
-func isOpen(pr prparser.PR) bool { return !pr.GetDraft() }
-
-func isDraft(pr prparser.PR) bool { return pr.GetDraft() }
+func withInactiveDraftsCapped(sortedDrafts []prview.PR, generatedAt time.Time) []prview.PR {
+	inactiveKept := 0
+	return utilities.Filter(sortedDrafts, func(pr prview.PR) bool {
+		if pr.IsActiveAsOf(generatedAt, prview.RecentActivityThreshold) {
+			return true
+		}
+		inactiveKept++
+		return inactiveKept <= MaxInactiveWIPPRs
+	})
+}

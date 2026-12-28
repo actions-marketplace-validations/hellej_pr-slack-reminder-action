@@ -65,11 +65,8 @@ func (c *client) listOpenPRs(
 ) ([]PRResult, error) {
 	query := buildListOpenPRsQuery(repositories)
 
-	callCtx, cancel := context.WithTimeout(ctx, pullRequestListTimeout)
-	defer cancel()
-
 	var data aliasedData[repositoryPullRequestsNode]
-	fieldErrors, err := c.graphql.Do(callCtx, query.text, query.variables, query.aliases, &data)
+	fieldErrors, err := c.graphql.Do(ctx, query.text, query.variables, query.aliases, &data)
 	if err != nil {
 		return nil, listOpenPRsError(err, query.repositoryByAlias)
 	}
@@ -128,15 +125,26 @@ func openPullRequestFromNode(node pullRequestNode) *PullRequest {
 	return pullRequest
 }
 
-const enrichedPullRequestSelection = `  number
-  reviews(first: 100){ nodes { state author { login __typename ... on User { name } } } }
-  comments(first: 100){ nodes { createdAt body author { login __typename ... on User { name } } } }`
+const enrichedPullRequestSelection = `  number mergeable isInMergeQueue
+  reviews(last: 100){ nodes { state submittedAt createdAt author { login __typename ... on User { name } } } }
+  latestOpinionatedReviews(last: 100, writersOnly: true){ nodes { state author { login __typename ... on User { name } } } }
+  comments(last: 100){ nodes { createdAt body author { login __typename ... on User { name } } } }
+  reviewThreads(last: 100){ nodes { isResolved comments(last: 1){ nodes { author { login __typename } } } } }
+  reviewRequests(first: 100){ nodes { requestedReviewer { __typename ... on User { login } } } }
+  timelineItems(itemTypes: [READY_FOR_REVIEW_EVENT], first: 1){ nodes { ... on ReadyForReviewEvent { createdAt } } }
+  reviewDismissals: timelineItems(itemTypes: [REVIEW_DISMISSED_EVENT], last: 100){ nodes { ... on ReviewDismissedEvent { previousReviewState review { author { login __typename ... on User { name } } } } } }`
 
-var enrichedPullRequestFragment = newPullRequestFragment("enrichedPr", enrichedPullRequestSelection)
+func enrichedPullRequestFragment(isReadingAssignees bool) pullRequestFragment {
+	return newPullRequestFragment(
+		"enrichedPr", withAssignedActorsIf(isReadingAssignees, enrichedPullRequestSelection),
+	)
+}
 
 // Fetches reviews and comments for the given PRs and returns them enriched, in input order.
 // Enrichment failures scoped to one PR are logged and leave that PR without reviewer info.
-func (c *client) enrichPRsWithReviewInfo(ctx context.Context, prResults []PRResult) ([]PR, error) {
+func (c *client) enrichPRsWithReviewInfo(
+	ctx context.Context, prResults []PRResult, isReadingAssignees bool,
+) ([]PR, error) {
 	log.Printf("\nFetching pull request reviews and comments for PRs")
 
 	batches := slices.Collect(slices.Chunk(prResults, enrichBatchSize))
@@ -147,7 +155,7 @@ func (c *client) enrichPRsWithReviewInfo(ctx context.Context, prResults []PRResu
 
 	for index, batch := range batches {
 		batchGroup.Go(func() error {
-			enriched, err := c.enrichPRBatch(batchCtx, batch)
+			enriched, err := c.enrichPRBatch(batchCtx, batch, isReadingAssignees)
 			enrichedBatches[index] = enriched
 			return err
 		})
@@ -158,18 +166,18 @@ func (c *client) enrichPRsWithReviewInfo(ctx context.Context, prResults []PRResu
 	return utilities.FlatMap(enrichedBatches), nil
 }
 
-func (c *client) enrichPRBatch(ctx context.Context, batch []PRResult) ([]PR, error) {
+func (c *client) enrichPRBatch(
+	ctx context.Context, batch []PRResult, isReadingAssignees bool,
+) ([]PR, error) {
 	query := buildPullRequestsQuery(
-		utilities.Map(batch, pullRequestRefOfResult), enrichedPullRequestFragment,
+		utilities.Map(batch, PRResult.getPullRequestRef),
+		enrichedPullRequestFragment(isReadingAssignees).selection(),
 	)
 
-	callCtx, cancel := context.WithTimeout(ctx, reviewsFetchTimeout)
-	defer cancel()
-
 	var data aliasedData[pullRequestWrapperNode]
-	fieldErrors, err := c.graphql.Do(callCtx, query.text, query.variables, query.aliases, &data)
+	fieldErrors, err := c.graphql.Do(ctx, query.text, query.variables, query.aliases, &data)
 	if err != nil && !failsOnlyOnePullRequest(err) {
-		return nil, enrichPRsWithReviewInfoError(err, query.repositoryByAlias)
+		return nil, pullRequestBatchError("reviews and comments", err, query.repositoryByAlias)
 	}
 	logRateLimit(data.RateLimit)
 
@@ -177,6 +185,9 @@ func (c *client) enrichPRBatch(ctx context.Context, batch []PRResult) ([]PR, err
 	for index, result := range batch {
 		alias := query.aliases[index]
 		enriched[index] = enrichedPR(result, data.ByAlias[alias], errorsForAlias(alias, err, fieldErrors))
+		if isReadingAssignees {
+			logAssignees(enriched[index])
+		}
 	}
 	return enriched, nil
 }
@@ -188,21 +199,19 @@ func failsOnlyOnePullRequest(err error) bool {
 	return errors.As(err, &prError)
 }
 
-func enrichPRsWithReviewInfoError(err error, repositoryByAlias map[string]models.Repository) error {
+// Names the repository when the error is scoped to one.
+func pullRequestBatchError(
+	fetched string, err error, repositoryByAlias map[string]models.Repository,
+) error {
 	var repoError repositoryError
 	if errors.As(err, &repoError) {
 		if repository, isKnownAlias := repositoryByAlias[repoError.alias]; isKnownAlias {
 			return fmt.Errorf(
-				"error fetching reviews and comments from %s/%s: %w",
-				repository.Owner, repository.Name, err,
+				"error fetching %s from %s/%s: %w", fetched, repository.Owner, repository.Name, err,
 			)
 		}
 	}
-	return fmt.Errorf("error fetching reviews and comments: %w", err)
-}
-
-func pullRequestRefOfResult(result PRResult) models.PullRequestRef {
-	return models.PullRequestRef{Repository: result.repository, Number: result.pr.GetNumber()}
+	return fmt.Errorf("error fetching %s: %w", fetched, err)
 }
 
 func enrichedPR(result PRResult, aliasNode *pullRequestWrapperNode, aliasError error) PR {
@@ -211,5 +220,7 @@ func enrichedPR(result PRResult, aliasNode *pullRequestWrapperNode, aliasError e
 		aliasError = cmp.Or(aliasError, errNoPullRequestReturned)
 	}
 	logEnrichment(result.repository, result.pr.GetNumber(), node, aliasError)
-	return prWithReviewers(result.pr, result.repository, node)
+	pr := prWithReviewers(result.pr, result.repository, node)
+	pr.HasCompleteReviewerInfo = aliasError == nil
+	return pr
 }
